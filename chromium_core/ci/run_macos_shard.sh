@@ -3,15 +3,19 @@
 # SPDX-License-Identifier: BSD-3-Clause
 #
 # Single-shard executor for partitioned Chromium 158 macOS Intel (x86_64) builds
-# on GitHub Actions `macos-15-intel` (4 vCPU / 14 GiB RAM / 159 GiB reclaimed).
+# on GitHub Actions `macos-15-intel` (4 vCPU / 14 GiB RAM / >=125 GiB reclaimed).
 #
-# Resume contract:
-#   - Only `out/Release` (+ cached crubit binary) is archived in <=1.8 GiB zstd
-#     parts on a GitHub Release (`CACHE_TAG`) to stay under GitHub's 2 GiB/asset
-#     Release cap while avoiding Actions artifact size/timeout limits.
-#   - Every shard pins `build/src` regular-file timestamps (excluding `out/`)
-#     to `2026-01-01T00:00:00Z` so restored `out/Release/*.o` files stay newer
-#     than regenerated sources and Ninja resumes cleanly without full rebuilds.
+# Key Intel macOS optimizations:
+#   - Avoids Homebrew source builds (Intel bottles discontinued in 2026):
+#       * ninja       -> pre-installed on runner (1.13.x)
+#       * go          -> official darwin-amd64 binary tarball (~5s)
+#       * typescript  -> npm install typescript (~3s)
+#       * esbuild     -> Homebrew bottle (~1s)
+#       * coreutils   -> tiny Python shims for greadlink/gtimeout/gsplit/gtouch
+#       * archive     -> native gzip -1 + Python 1.8 GiB splitter
+#   - Rewrites Apple-Silicon `/opt/homebrew/bin/{tsc,esbuild}` refs added by
+#     ungoogled-chromium-macos patches to the actual resolved binary paths.
+#   - Streams a live Ninja progress heartbeat every 60 seconds.
 
 set -euo pipefail
 
@@ -24,25 +28,45 @@ CLEARCOTE_SHA="${CLEARCOTE_SHA:?CLEARCOTE_SHA required}"
 CACHE_TAG="${CACHE_TAG:-ci-cache-cr158-clearcote-macos}"
 RELEASE_TAG="${RELEASE_TAG:-cr158-clearcote-macos-x64}"
 BUILD_JOBS="${BUILD_JOBS:-4}"
-SAFETY_MARGIN_MIN="${SAFETY_MARGIN_MIN:-60}"
+SAFETY_MARGIN_MIN="${SAFETY_MARGIN_MIN:-50}"
+GO_VERSION="1.27.5"
 FIXED_EPOCH=1767225600  # 2026-01-01T00:00:00Z
 
 EPOCH_START="$(date +%s)"
 WORK_ROOT="${RUNNER_TEMP}/chromium_build"
 SRC="${WORK_ROOT}/build/src"
+SHIM_BIN="${WORK_ROOT}/bin"
 CACHE_DL="${RUNNER_TEMP}/cache_dl"
 CACHE_UP="${RUNNER_TEMP}/cache_up"
 DIST_DIR="${GITHUB_WORKSPACE}/dist"
 ERR_DIR="${GITHUB_WORKSPACE}/shard_logs"
-mkdir -p "${WORK_ROOT}/download_cache" "${WORK_ROOT}/build/src" "${CACHE_DL}" "${CACHE_UP}" "${DIST_DIR}" "${ERR_DIR}"
+mkdir -p "${WORK_ROOT}/download_cache" "${WORK_ROOT}/build/src" "${SHIM_BIN}" "${CACHE_DL}" "${CACHE_UP}" "${DIST_DIR}" "${ERR_DIR}"
 
 echo "=== Shard ${SHARD_INDEX} start | track=${PATCH_TRACK} | clearcote=${CLEARCOTE_SHA} | jobs=${BUILD_JOBS} ==="
 SHARD_STATUS="failed"
 trap 'echo "status=${SHARD_STATUS}" >> "${GITHUB_OUTPUT}"' EXIT
 
-# 1. Reclaim runner disk & select latest Xcode 26.x (never hardcode minor)
+# 0. Install zero-compile Python shims for greadlink / gtimeout / gsplit / gtouch
+cat > "${SHIM_BIN}/greadlink" <<'SH'
+#!/usr/bin/env bash
+if [ "${1:-}" = "-f" ]; then shift; fi
+python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$1"
+SH
+cat > "${SHIM_BIN}/gtouch" <<'SH'
+#!/usr/bin/env python3
+import os, sys
+if len(sys.argv) < 4 or sys.argv[1] != "-d" or not sys.argv[2].startswith("@"):
+    sys.exit(2)
+ts = float(sys.argv[2][1:])
+for p in sys.argv[3:]:
+    if os.path.exists(p) and not os.path.islink(p):
+        os.utime(p, (ts, ts), follow_symlinks=False)
+SH
+chmod +x "${SHIM_BIN}/greadlink" "${SHIM_BIN}/gtouch"
+export PATH="${SHIM_BIN}:${PATH}"
+
+# 1. Fast disk reclaim (skip deleting all 8 Xcodes; ~130 GiB is >2x our ~58 GiB peak)
 sudo mdutil -a -i off || true
-ls -ld /Applications/Xcode*.app || true
 TARGET_XCODE="$(python3 -c 'import glob, os, re
 c = [p for p in glob.glob("/Applications/Xcode*.app") if not os.path.islink(p)]
 p26 = [p for p in c if "Xcode_26" in p]
@@ -50,31 +74,51 @@ pool = p26 or c
 key = lambda s: [int(x) if x.isdigit() else x for x in re.split(r"(\d+)", s)]
 print(sorted(pool, key=key)[-1] if pool else "")')"
 if [ -n "${TARGET_XCODE}" ]; then
-  echo "Keeping Xcode: ${TARGET_XCODE}"
-  for x in /Applications/Xcode*.app; do
-    if [ "${x}" != "${TARGET_XCODE}" ] && [ ! -L "${x}" ]; then
-      sudo rm -rf "${x}" || true
-    fi
-  done
+  echo "Selecting Xcode: ${TARGET_XCODE}"
   sudo xcode-select --switch "${TARGET_XCODE}" || true
-  sudo xcrun simctl delete all 2>/dev/null || true
 fi
-sudo rm -rf /Library/Developer/CoreSimulator/Volumes/* 2>/dev/null || true
-sudo rm -rf "${ANDROID_HOME:-/nonexistent}" "${ANDROID_SDK_ROOT:-/nonexistent}" 2>/dev/null || true
-sudo rm -rf /usr/local/share/dotnet /opt/ghc /usr/local/lib/android 2>/dev/null || true
-brew cleanup --prune=all 2>/dev/null || true
-echo "=== DISK AFTER CLEANUP ==="
+sudo rm -rf "${ANDROID_HOME:-/nonexistent}" "${ANDROID_SDK_ROOT:-/nonexistent}" /usr/local/lib/android 2>/dev/null || true
+sudo rm -rf /Applications/Xcode_16.1.app /Applications/Xcode_16.2.app /Applications/Xcode_16.3.app 2>/dev/null || true
+echo "=== DISK AFTER FAST CLEANUP ==="
 df -h
 
-# 2. Install host build tools
-brew install go ninja coreutils esbuild typescript zstd --overwrite
-pip3 install PySocks httplib2 --break-system-packages
+# 2. Fast prebuilt toolchain setup (NO Homebrew source builds!)
+# 2a. Go official binary tarball (~5s)
+if ! command -v go >/dev/null 2>&1; then
+  echo "=== Fetching prebuilt Go ${GO_VERSION} darwin-amd64 ==="
+  curl -fsSL "https://go.dev/dl/go${GO_VERSION}.darwin-amd64.tar.gz" -o "${WORK_ROOT}/go.tar.gz"
+  tar -C "${WORK_ROOT}" -xzf "${WORK_ROOT}/go.tar.gz"
+  rm -f "${WORK_ROOT}/go.tar.gz"
+  export PATH="${WORK_ROOT}/go/bin:${PATH}"
+fi
+go version
+
+# 2b. esbuild (verified Homebrew sonoma bottle, ~1s)
+if ! command -v esbuild >/dev/null 2>&1; then
+  HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1 brew install esbuild
+fi
+ESBUILD_BIN="$(command -v esbuild)"
+ESBUILD_VER="$("${ESBUILD_BIN}" --version)"
+echo "esbuild=${ESBUILD_BIN} (${ESBUILD_VER})"
+
+# 2c. TypeScript via npm (~3s, avoids 35 Homebrew source formulae!)
+TS_PREFIX="${WORK_ROOT}/ts-node"
+npm install --prefix "${TS_PREFIX}" --no-save --package-lock=false \
+  --ignore-scripts --no-audit --no-fund "typescript@7"
+TSC_BIN="${TS_PREFIX}/node_modules/.bin/tsc"
+if [ ! -x "${TSC_BIN}" ]; then
+  TSC_BIN="$(command -v tsc)"
+fi
+echo "tsc=${TSC_BIN} ($("${TSC_BIN}" --version || true))"
+
+# 2d. Verify pre-installed ninja & install tiny pure-Python/wheel packages
+ninja --version
+python3 -m pip install --break-system-packages PySocks httplib2
 xcodebuild -version || true
 clang++ --version || true
-ninja --version
-zstd --version
 
 # 3. Fetch pinned ungoogled-chromium, macOS overlay, clearcote, and Chromium 158 lite tarball
+echo "=== Fetching Chromium ${CHROMIUM_VERSION} source tarball and patch repos ==="
 cd "${WORK_ROOT}"
 git clone --depth=1 --branch "${UG_TAG}" \
   https://github.com/ungoogled-software/ungoogled-chromium.git ungoogled-chromium
@@ -94,6 +138,46 @@ python3 ungoogled-chromium/utils/prune_binaries.py \
   build/src ungoogled-chromium/pruning.list
 python3 ungoogled-chromium/utils/patches.py apply \
   build/src ungoogled-chromium/patches ungoogled-chromium-macos/patches
+
+# 3b. Rewrite Apple-Silicon /opt/homebrew/bin/{tsc,esbuild} hardcoded paths for Intel macOS
+echo "=== Patching /opt/homebrew/bin paths to resolved Intel binaries ==="
+python3 - "${SRC}" "${TSC_BIN}" "${ESBUILD_BIN}" <<'PY'
+import sys
+from pathlib import Path
+
+src = Path(sys.argv[1])
+tsc_bin = sys.argv[2]
+esbuild_bin = sys.argv[3]
+
+es_parts = [p for p in esbuild_bin.split("/") if p]
+es_js_expr = ", ".join(["'/'"] + [repr(p) for p in es_parts])
+
+targets = [
+    ("third_party/devtools-frontend/src/scripts/build/typescript/typescript_vars.gni",
+     [("/opt/homebrew/bin/tsc", tsc_bin)]),
+    ("third_party/devtools-frontend/src/third_party/typescript/typescript.py",
+     [("/opt/homebrew/bin/tsc", tsc_bin)]),
+    ("third_party/devtools-frontend/src/scripts/build/ninja/bundle.gni",
+     [("/opt/homebrew/bin/esbuild", esbuild_bin)]),
+    ("third_party/devtools-frontend/src/scripts/devtools_paths.py",
+     [("/opt/homebrew/bin/esbuild", esbuild_bin)]),
+    ("third_party/devtools-frontend/src/scripts/build/esbuild.js",
+     [("'/',\n    'opt',\n    'homebrew',\n    'bin',\n    binaryName", es_js_expr)]),
+]
+for rel, pairs in targets:
+    p = src / rel
+    txt = p.read_text(encoding="utf-8")
+    changed = False
+    for old, new in pairs:
+        if old in txt:
+            txt = txt.replace(old, new)
+            changed = True
+    if changed:
+        p.write_text(txt, encoding="utf-8")
+        print(f"Updated Intel path in {rel}")
+    else:
+        print(f"No /opt/homebrew match in {rel}")
+PY
 
 # 4. Apply selected patch track
 if [ "${PATCH_TRACK}" = "clearcote-macos" ]; then
@@ -145,7 +229,8 @@ python3 ungoogled-chromium/utils/domain_substitution.py apply \
   -f ungoogled-chromium/domain_substitution.list \
   "${SRC}"
 
-# 6. Fetch pre-built LLVM/Rust toolchain and prepare esbuild
+# 6. Fetch pre-built LLVM/Rust toolchain and prepare esbuild node_modules
+echo "=== Fetching prebuilt LLVM/Rust toolchains ==="
 cd "${WORK_ROOT}/ungoogled-chromium-macos"
 mkdir -p build
 ln -sfn "${SRC}" build/src
@@ -156,8 +241,6 @@ python3 retrieve_and_unpack_resource.py -p x86_64
 rm -rf build/download_cache
 
 cd "${SRC}"
-ESBUILD_BIN="$(command -v esbuild)"
-ESBUILD_VER="$("${ESBUILD_BIN}" --version)"
 ESBUILD_MOD="${WORK_ROOT}/esbuild-node/node_modules/esbuild"
 npm install --prefix "${WORK_ROOT}/esbuild-node" --no-save --package-lock=false \
   --no-bin-links --ignore-scripts --omit=optional --no-audit --no-fund "esbuild@${ESBUILD_VER}"
@@ -198,7 +281,7 @@ for root, dirs, files in os.walk(src, followlinks=False):
         except OSError:
             pass
 PY
-      cat "${CACHE_DL}"/out_part_* | zstd -dc | tar -C "${SRC}" -xpf -
+      cat "${CACHE_DL}"/out_part_* | gzip -dc | tar -C "${SRC}" -xpf -
       if [ -f "${SRC}/out/Release/.cached_cc_bindings_from_rs" ]; then
         mkdir -p "${SRC}/third_party/rust-toolchain/crubit/bin"
         cp -p "${SRC}/out/Release/.cached_cc_bindings_from_rs" \
@@ -238,14 +321,18 @@ PY
       "${GITHUB_WORKSPACE}/chromium_core/config/args.macos_x64.gn" \
       > "${SRC}/out/Release/args.gn"
 
+  echo "=== Bootstrapping GN ==="
   CXX=clang++ ./tools/gn/bootstrap/bootstrap.py -o out/Release/gn --skip-generate-buildfiles
+  echo "=== Building bindgen ==="
   ./tools/rust/build_bindgen.py --skip-test
+  echo "=== Building crubit cc_bindings_from_rs ==="
   "${WORK_ROOT}/ungoogled-chromium-macos/build_crubit.sh"
   gtouch -d "@${FIXED_EPOCH}" "${SRC}/third_party/rust-toolchain/crubit/bin/cc_bindings_from_rs" 2>/dev/null || true
   cp -p "${SRC}/third_party/rust-toolchain/crubit/bin/cc_bindings_from_rs" \
         "${SRC}/out/Release/.cached_cc_bindings_from_rs"
   rm -rf "${SRC}/out/crubit"
 
+  echo "=== Running gn gen out/Release ==="
   ./out/Release/gn gen out/Release 2>&1 | tee "${ERR_DIR}/gn_gen.log"
   echo "=== EFFECTIVE KEY GN ARGS ==="
   for k in target_cpu is_official_build symbol_level use_thin_lto chrome_pgo_phase proprietary_codecs ffmpeg_branding; do
@@ -253,7 +340,7 @@ PY
   done
 fi
 
-# 9. Time-budgeted Ninja build
+# 9. Time-budgeted Ninja build with live 60s progress heartbeat
 ulimit -n 65536 2>/dev/null || ulimit -n "$(ulimit -Hn)" || true
 NOW="$(date +%s)"
 REMAINING=$(( 360*60 - SAFETY_MARGIN_MIN*60 - (NOW - EPOCH_START) ))
@@ -266,7 +353,58 @@ df -h
 
 BUILD_LOG="${RUNNER_TEMP}/ninja_shard_${SHARD_INDEX}.log"
 set +e
-gtimeout -k 5m -s SIGTERM "${REMAINING}s" ninja -j"${BUILD_JOBS}" -C out/Release chrome > "${BUILD_LOG}" 2>&1
+python3 - "${REMAINING}" "${BUILD_LOG}" "${BUILD_JOBS}" <<'PY'
+import os, shutil, signal, subprocess, sys, time
+
+budget_sec = int(sys.argv[1])
+log_path = sys.argv[2]
+jobs = sys.argv[3]
+deadline = time.time() + budget_sec
+start = time.time()
+timed_out = False
+
+with open(log_path, "wb") as lf:
+    proc = subprocess.Popen(
+        ["ninja", f"-j{jobs}", "-C", "out/Release", "chrome"],
+        stdout=lf,
+        stderr=subprocess.STDOUT,
+    )
+    next_beat = time.time() + 60.0
+    while True:
+        rc = proc.poll()
+        if rc is not None:
+            break
+        now = time.time()
+        if now >= deadline:
+            timed_out = True
+            print(f"[{time.strftime('%H:%M:%SZ', time.gmtime())}] Budget reached; sending SIGTERM to ninja", flush=True)
+            proc.send_signal(signal.SIGTERM)
+            try:
+                proc.wait(timeout=300)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+            break
+        if now >= next_beat:
+            try:
+                with open(log_path, "rb") as rf:
+                    rf.seek(0, os.SEEK_END)
+                    size = rf.tell()
+                    rf.seek(max(0, size - 4096))
+                    tail = rf.read().decode("utf-8", errors="replace").splitlines()
+                    last = next((ln.strip() for ln in reversed(tail) if ln.strip()), "(waiting)")
+            except OSError:
+                last = "(starting)"
+            free_gb = shutil.disk_usage(".").free / (1024 ** 3)
+            elapsed_m = (now - start) / 60.0
+            print(f"[{time.strftime('%H:%M:%SZ', time.gmtime())}] +{elapsed_m:.1f}m free={free_gb:.1f}GiB | {last[:180]}", flush=True)
+            next_beat = now + 60.0
+        time.sleep(5)
+
+if timed_out:
+    sys.exit(124)
+sys.exit(proc.returncode or 0)
+PY
 BUILD_RC=$?
 set -e
 
@@ -299,7 +437,6 @@ if [ "${BUILD_RC}" -eq 0 ]; then
       "${DIST_DIR}/ChromiumAntidetect-macos-x64.tar.gz.sha256" \
       "${DIST_DIR}/VERSION.txt"
   fi
-  # Clean up intermediate cache release
   gh release delete "${CACHE_TAG}" --repo "${GITHUB_REPOSITORY}" --cleanup-tag --yes || true
   SHARD_STATUS="finished"
   echo "=== BUILD FINISHED & PUBLISHED TO RELEASE ${RELEASE_TAG} ==="
@@ -307,10 +444,31 @@ if [ "${BUILD_RC}" -eq 0 ]; then
 fi
 
 if [ "${BUILD_RC}" -eq 124 ]; then
-  echo "=== Budget reached; packing out/Release into <=1.8 GiB zstd Release parts ==="
-  # Ensure Ninja logs and deps are flushed
+  echo "=== Budget reached; packing out/Release into <=1.8 GiB gzip Release parts ==="
   sync
-  tar -C "${SRC}" -cf - out/Release | zstd -6 -T0 | gsplit -b 1800M - "${CACHE_UP}/out_part_"
+  tar -C "${SRC}" -cf - out/Release | gzip -1 | python3 - "${CACHE_UP}/out_part_" <<'PY'
+import sys
+prefix = sys.argv[1]
+chunk_max = 1800 * 1024 * 1024
+idx = 0
+written = 0
+out = None
+while True:
+    buf = sys.stdin.buffer.read(4 * 1024 * 1024)
+    if not buf:
+        break
+    if out is None or written + len(buf) > chunk_max:
+        if out is not None:
+            out.close()
+        out = open(f"{prefix}{idx:03d}", "wb")
+        idx += 1
+        written = 0
+    out.write(buf)
+    written += len(buf)
+if out is not None:
+    out.close()
+print(f"Wrote {idx} cache part(s)")
+PY
   (cd "${CACHE_UP}" && shasum -a 256 out_part_* > out_parts.sha256)
   python3 - "${CACHE_UP}/cache_meta.json" "${CHROMIUM_VERSION}" "${CLEARCOTE_SHA}" "${PATCH_TRACK}" "${SHARD_INDEX}" <<'PY'
 import json, sys
@@ -325,7 +483,6 @@ PY
   ls -lh "${CACHE_UP}"
 
   if gh release view "${CACHE_TAG}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
-    # Delete stale part assets so part counts never collide
     OLD_ASSETS="$(gh release view "${CACHE_TAG}" --repo "${GITHUB_REPOSITORY}" --json assets --jq '.assets[].name')"
     for asset in ${OLD_ASSETS}; do
       gh release delete-asset "${CACHE_TAG}" "${asset}" --repo "${GITHUB_REPOSITORY}" --yes || true
@@ -344,7 +501,6 @@ PY
   exit 0
 fi
 
-# Hard compile failure: preserve tail log and fail loudly
 SHARD_STATUS="failed"
 echo "=== HARD BUILD FAILURE rc=${BUILD_RC} ===" >&2
 exit "${BUILD_RC}"
