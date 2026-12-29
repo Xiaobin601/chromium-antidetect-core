@@ -1,0 +1,33 @@
+# Copyright 2026 The Antidetect Chromium Authors
+# SPDX-License-Identifier: BSD-3-Clause
+#
+# Production Release GN arguments for macOS Intel (x86_64) Chromium 158 builds.
+# Designed for GitHub Actions `macos-15-intel` or dedicated macOS build hosts.
+
+target_os = "mac"
+target_cpu = "x64"
+is_clang = true
+is_debug = false
+is_official_build = true
+is_component_build = false
+symbol_level = 0
+blink_symbol_level = 0
+v8_symbol_level = 0
+enable_nacl = false
+enable_rust = true
+enable_swiftshader = true
+enable_updater = false
+enterprise_cdp_attribution = false
+enable_iterator_debugging = false
+enable_mse_mpeg2ts_stream_parser = true
+fatal_linker_warnings = false
+proprietary_codecs = true
+ffmpeg_branding = "Chrome"
+chrome_pgo_phase = 0
+treat_warnings_as_errors = false
+enable_reporting = false
+use_thin_lto = false
+use_sysroot = false
+v8_use_metagen = false
+added_rust_stdlib_libs = ["addr2line", "adler2", "gimli", "miniz_oxide"]
+rust_crubit_root = "//third_party/rust-toolchain/crubit"

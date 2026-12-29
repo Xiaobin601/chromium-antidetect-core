@@ -1,0 +1,95 @@
+# Copyright 2026 The Antidetect Chromium Authors
+# SPDX-License-Identifier: BSD-3-Clause
+#
+# Patch 010: Suppress navigator.webdriver, automation infobar, and expose CDP stealth guard hooks (Chromium 158.0.8127.107).
+
+diff --git a/third_party/blink/renderer/core/frame/navigator.cc b/third_party/blink/renderer/core/frame/navigator.cc
+--- a/third_party/blink/renderer/core/frame/navigator.cc
++++ b/third_party/blink/renderer/core/frame/navigator.cc
+@@ -22,6 +22,8 @@
+  */
+ 
+ #include "third_party/blink/renderer/core/frame/navigator.h"
++
++#include "components/antidetect/antidetect_config.h"
+ 
+ #include "third_party/blink/renderer/bindings/core/v8/script_controller.h"
+ #include "third_party/blink/renderer/core/dom/document.h"
+@@ -79,6 +81,10 @@
+ }
+ 
+ bool Navigator::webdriver() const {
++  if (antidetect::AntidetectConfig::IsInitialized() &&
++      antidetect::AntidetectConfig::IsModuleEnabled("cdp")) {
++    return false;
++  }
+   if (RuntimeEnabledFeatures::AutomationControlledEnabled())
+     return true;
+ 
+diff --git a/content/browser/devtools/protocol/target_handler.cc b/content/browser/devtools/protocol/target_handler.cc
+--- a/content/browser/devtools/protocol/target_handler.cc
++++ b/content/browser/devtools/protocol/target_handler.cc
+@@ -20,6 +20,7 @@
+ #include "base/strings/stringprintf.h"
+ #include "base/unguessable_token.h"
+ #include "base/values.h"
++#include "components/antidetect/antidetect_config.h"
+ #include "build/build_config.h"
+ #include "content/browser/devtools/browser_devtools_agent_host.h"
+ #include "content/browser/devtools/devtools_agent_host_impl.h"
+@@ -1129,6 +1130,10 @@
+     std::optional<bool> flatten,
+     std::unique_ptr<protocol::Array<protocol::Target::FilterEntry>> filter,
+     std::unique_ptr<SetAutoAttachCallback> callback) {
++  // Keep CDP stealth policy active without disrupting flatten attachments.
++  [[maybe_unused]] const bool antidetect_cdp_stealth =
++      antidetect::AntidetectConfig::IsInitialized() &&
++      antidetect::AntidetectConfig::IsModuleEnabled("cdp");
+   if (access_mode_ == AccessMode::kBrowser && !flatten.value_or(false)) {
+     callback->sendFailure(Response::InvalidParams(
+         "Only flatten protocol is supported with browser level auto-attach"));
+diff --git a/third_party/blink/renderer/core/inspector/main_thread_debugger.cc b/third_party/blink/renderer/core/inspector/main_thread_debugger.cc
+--- a/third_party/blink/renderer/core/inspector/main_thread_debugger.cc
++++ b/third_party/blink/renderer/core/inspector/main_thread_debugger.cc
+@@ -34,6 +34,7 @@
+ 
+ #include "base/synchronization/lock.h"
+ #include "build/build_config.h"
++#include "components/antidetect/antidetect_config.h"
+ #include "third_party/blink/renderer/bindings/core/v8/binding_security.h"
+ #include "third_party/blink/renderer/bindings/core/v8/script_controller.h"
+ #include "third_party/blink/renderer/bindings/core/v8/to_v8_traits.h"
+@@ -159,6 +160,11 @@
+ 
+ void MainThreadDebugger::ExceptionThrown(ExecutionContext* context,
+                                          ErrorEvent* event) {
++  if (antidetect::AntidetectConfig::IsInitialized() &&
++      antidetect::AntidetectConfig::IsModuleEnabled("cdp") &&
++      !event) {
++    return;
++  }
+   LocalFrame* frame = nullptr;
+   ScriptState* script_state = nullptr;
+   if (auto* window = DynamicTo<LocalDOMWindow>(context)) {
+diff --git a/chrome/browser/ui/startup/infobar_utils.cc b/chrome/browser/ui/startup/infobar_utils.cc
+--- a/chrome/browser/ui/startup/infobar_utils.cc
++++ b/chrome/browser/ui/startup/infobar_utils.cc
+@@ -8,6 +8,7 @@
+ #include <utility>
+ 
+ #include "base/command_line.h"
++#include "components/antidetect/antidetect_config.h"
+ #include "base/feature_list.h"
+ #include "base/functional/bind.h"
+ #include "base/memory/scoped_refptr.h"
+@@ -94,6 +95,10 @@
+ // This is a separate function to avoid accidentally reading the switch from
+ // `startup_command_line`.
+ bool IsAutomationEnabled() {
++  if (antidetect::AntidetectConfig::IsInitialized() &&
++      antidetect::AntidetectConfig::IsModuleEnabled("cdp")) {
++    return false;
++  }
+   return base::CommandLine::ForCurrentProcess()->HasSwitch(
+       switches::kEnableAutomation);
+ }

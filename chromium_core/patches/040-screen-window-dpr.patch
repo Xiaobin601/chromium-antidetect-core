@@ -1,0 +1,138 @@
+# Copyright 2026 The Antidetect Chromium Authors
+# SPDX-License-Identifier: BSD-3-Clause
+#
+# Patch 040: Align Screen, outerWidth/outerHeight, DPR, and CSS media values with AntidetectConfig (Chromium 158.0.8127.107).
+
+diff --git a/third_party/blink/renderer/core/frame/screen.cc b/third_party/blink/renderer/core/frame/screen.cc
+--- a/third_party/blink/renderer/core/frame/screen.cc
++++ b/third_party/blink/renderer/core/frame/screen.cc
+@@ -28,6 +28,8 @@
+ 
+ #include "third_party/blink/renderer/core/frame/screen.h"
+ 
++#include "components/antidetect/antidetect_config.h"
++
+ #include "base/numerics/safe_conversions.h"
+ #include "services/network/public/mojom/permissions_policy/permissions_policy_feature.mojom-blink.h"
+ #include "third_party/blink/renderer/core/dom/document.h"
+@@ -90,12 +92,20 @@
+ int Screen::height() const {
+   if (!DomWindow())
+     return 0;
++  if (antidetect::AntidetectConfig::IsInitialized() &&
++      antidetect::AntidetectConfig::IsModuleEnabled("screen")) {
++    return antidetect::AntidetectConfig::Get().screen_height;
++  }
+   return GetRect(/*available=*/false).height();
+ }
+ 
+ int Screen::width() const {
+   if (!DomWindow())
+     return 0;
++  if (antidetect::AntidetectConfig::IsInitialized() &&
++      antidetect::AntidetectConfig::IsModuleEnabled("screen")) {
++    return antidetect::AntidetectConfig::Get().screen_width;
++  }
+   return GetRect(/*available=*/false).width();
+ }
+ 
+@@ -133,12 +143,20 @@
+ int Screen::availHeight() const {
+   if (!DomWindow())
+     return 0;
++  if (antidetect::AntidetectConfig::IsInitialized() &&
++      antidetect::AntidetectConfig::IsModuleEnabled("screen")) {
++    return antidetect::AntidetectConfig::Get().avail_height;
++  }
+   return GetRect(/*available=*/true).height();
+ }
+ 
+ int Screen::availWidth() const {
+   if (!DomWindow())
+     return 0;
++  if (antidetect::AntidetectConfig::IsInitialized() &&
++      antidetect::AntidetectConfig::IsModuleEnabled("screen")) {
++    return antidetect::AntidetectConfig::Get().avail_width;
++  }
+   return GetRect(/*available=*/true).width();
+ }
+ 
+diff --git a/third_party/blink/renderer/core/frame/local_dom_window.cc b/third_party/blink/renderer/core/frame/local_dom_window.cc
+--- a/third_party/blink/renderer/core/frame/local_dom_window.cc
++++ b/third_party/blink/renderer/core/frame/local_dom_window.cc
+@@ -25,6 +25,8 @@
+  */
+ 
+ #include "third_party/blink/renderer/core/frame/local_dom_window.h"
++
++#include "components/antidetect/antidetect_config.h"
+ 
+ #include <memory>
+ #include <optional>
+@@ -1717,6 +1719,10 @@
+                 chrome_client.GetScreenInfo(*frame).device_scale_factor));
+   }
+   int height = chrome_client.RootWindowRect(*frame).height();
++  if (antidetect::AntidetectConfig::IsInitialized() &&
++      antidetect::AntidetectConfig::IsModuleEnabled("screen")) {
++    height = std::min(height, antidetect::AntidetectConfig::Get().avail_height);
++  }
+   if (document() && document()->TextScaleMetaTagPresent()) {
+     height = static_cast<int>(lroundf(
+         height * chrome_client.GetScreenInfo(*frame).text_scale_multiplier));
+@@ -1962,6 +1968,10 @@
+ double LocalDOMWindow::devicePixelRatio() const {
+   if (!GetFrame()) {
+     return 0.0;
++  }
++  if (antidetect::AntidetectConfig::IsInitialized() &&
++      antidetect::AntidetectConfig::IsModuleEnabled("screen")) {
++    return antidetect::AntidetectConfig::Get().dpr;
+   }
+ 
+   return GetFrame()->DevicePixelRatio();
+diff --git a/third_party/blink/renderer/core/css/media_values.cc b/third_party/blink/renderer/core/css/media_values.cc
+--- a/third_party/blink/renderer/core/css/media_values.cc
++++ b/third_party/blink/renderer/core/css/media_values.cc
+@@ -3,6 +3,8 @@
+ // found in the LICENSE file.
+ 
+ #include "third_party/blink/renderer/core/css/media_values.h"
++
++#include "components/antidetect/antidetect_config.h"
+ 
+ #include "third_party/blink/public/common/css/scripting.h"
+ #include "third_party/blink/renderer/core/css/css_resolution_units.h"
+@@ -167,6 +169,10 @@
+   const display::ScreenInfo& screen_info =
+       frame->GetPage()->GetChromeClient().GetScreenInfo(*frame);
+   int device_width = screen_info.rect.width();
++  if (antidetect::AntidetectConfig::IsInitialized() &&
++      antidetect::AntidetectConfig::IsModuleEnabled("screen")) {
++    device_width = antidetect::AntidetectConfig::Get().screen_width;
++  }
+   if (frame->GetSettings()->GetReportScreenSizeInPhysicalPixelsQuirk()) {
+     device_width = static_cast<int>(
+         lroundf(device_width * screen_info.device_scale_factor));
+@@ -179,6 +185,10 @@
+   const display::ScreenInfo& screen_info =
+       frame->GetPage()->GetChromeClient().GetScreenInfo(*frame);
+   int device_height = screen_info.rect.height();
++  if (antidetect::AntidetectConfig::IsInitialized() &&
++      antidetect::AntidetectConfig::IsModuleEnabled("screen")) {
++    device_height = antidetect::AntidetectConfig::Get().screen_height;
++  }
+   if (frame->GetSettings()->GetReportScreenSizeInPhysicalPixelsQuirk()) {
+     device_height = static_cast<int>(
+         lroundf(device_height * screen_info.device_scale_factor));
+@@ -193,6 +203,10 @@
+ }
+ 
+ float MediaValues::CalculateDevicePixelRatio(LocalFrame* frame) {
++  if (antidetect::AntidetectConfig::IsInitialized() &&
++      antidetect::AntidetectConfig::IsModuleEnabled("screen")) {
++    return static_cast<float>(antidetect::AntidetectConfig::Get().dpr);
++  }
+   return frame->DevicePixelRatio();
+ }
+ 

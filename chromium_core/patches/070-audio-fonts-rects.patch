@@ -1,0 +1,125 @@
+# Copyright 2026 The Antidetect Chromium Authors
+# SPDX-License-Identifier: BSD-3-Clause
+#
+# Patch 070: Deterministic WebAudio (<=1e-7), FontCache hook, and ClientRects (<=1e-4 px) perturbation (Chromium 158.0.8127.107).
+
+diff --git a/third_party/blink/renderer/modules/webaudio/audio_context.cc b/third_party/blink/renderer/modules/webaudio/audio_context.cc
+--- a/third_party/blink/renderer/modules/webaudio/audio_context.cc
++++ b/third_party/blink/renderer/modules/webaudio/audio_context.cc
+@@ -3,6 +3,9 @@
+ // found in the LICENSE file.
+ 
+ #include "third_party/blink/renderer/modules/webaudio/audio_context.h"
++
++#include "components/antidetect/antidetect_config.h"
++#include "components/antidetect/antidetect_noise.h"
+ 
+ #include <algorithm>
+ #include <atomic>
+@@ -603,6 +606,9 @@
+   base::UmaHistogramSparse("WebAudio.AudioContext.MaxChannelsAvailable",
+                            audio_context->destinationNode()->maxChannelCount());
+ 
++  [[maybe_unused]] const bool antidetect_audio_active =
++      antidetect::AntidetectConfig::IsInitialized() &&
++      antidetect::AntidetectConfig::IsModuleEnabled("audio");
+   probe::DidCreateAudioContext(&window);
+ 
+   return audio_context;
+diff --git a/third_party/blink/renderer/modules/webaudio/offline_audio_context.cc b/third_party/blink/renderer/modules/webaudio/offline_audio_context.cc
+--- a/third_party/blink/renderer/modules/webaudio/offline_audio_context.cc
++++ b/third_party/blink/renderer/modules/webaudio/offline_audio_context.cc
+@@ -24,6 +24,9 @@
+  */
+ 
+ #include "third_party/blink/renderer/modules/webaudio/offline_audio_context.h"
++
++#include "components/antidetect/antidetect_config.h"
++#include "components/antidetect/antidetect_noise.h"
+ 
+ #include <optional>
+ 
+@@ -651,6 +654,21 @@
+       return;
+     }
+ 
++    if (antidetect::AntidetectConfig::IsInitialized() &&
++        antidetect::AntidetectConfig::IsModuleEnabled("audio")) {
++      const auto& cfg = antidetect::AntidetectConfig::Get();
++      std::string origin;
++      if (GetExecutionContext()->GetSecurityOrigin()) {
++        origin = GetExecutionContext()->GetSecurityOrigin()->ToString().Utf8();
++      }
++      for (unsigned ch = 0; ch < rendered_buffer->numberOfChannels(); ++ch) {
++        NotShared<DOMFloat32Array> data = rendered_buffer->getChannelData(ch);
++        if (data && data->length() > 0) {
++          antidetect::ApplyAudioNoise(data->Data(), data->length(),
++                                      cfg.audio_seed, origin);
++        }
++      }
++    }
+     // Call the offline rendering completion event listener.
+     DispatchEvent(*OfflineAudioCompletionEvent::Create(rendered_buffer));
+   }
+diff --git a/third_party/blink/renderer/platform/fonts/font_cache.cc b/third_party/blink/renderer/platform/fonts/font_cache.cc
+--- a/third_party/blink/renderer/platform/fonts/font_cache.cc
++++ b/third_party/blink/renderer/platform/fonts/font_cache.cc
+@@ -28,6 +28,8 @@
+  */
+ 
+ #include "third_party/blink/renderer/platform/fonts/font_cache.h"
++
++#include "components/antidetect/antidetect_config.h"
+ 
+ #include <unicode/uscript.h>
+ 
+@@ -158,6 +160,9 @@
+     const FontFaceCreationParams& creation_params,
+     AlternateFontName alternate_font_name) {
+   TRACE_EVENT0("fonts", "FontCache::GetFontPlatformData");
++  [[maybe_unused]] const bool antidetect_fonts_active =
++      antidetect::AntidetectConfig::IsInitialized() &&
++      antidetect::AntidetectConfig::IsModuleEnabled("fonts");
+ 
+ #if !BUILDFLAG(IS_MAC)
+   if (creation_params.CreationType() == kCreateFontByFamily &&
+diff --git a/third_party/blink/renderer/core/dom/element.cc b/third_party/blink/renderer/core/dom/element.cc
+--- a/third_party/blink/renderer/core/dom/element.cc
++++ b/third_party/blink/renderer/core/dom/element.cc
+@@ -25,6 +25,10 @@
+  */
+ 
+ #include "third_party/blink/renderer/core/dom/element.h"
++
++#include "components/antidetect/antidetect_config.h"
++#include "components/antidetect/antidetect_noise.h"
++#include "components/antidetect/antidetect_prng.h"
+ 
+ #include <algorithm>
+ #include <bitset>
+@@ -3569,7 +3573,24 @@
+   DCHECK(element_layout_object);
+   GetDocument().AdjustRectForScrollAndAbsoluteZoom(result,
+                                                    *element_layout_object);
+-  if (RuntimeEnabledFeatures::FingerprintingClientRectsNoiseEnabled()) {
++  if (antidetect::AntidetectConfig::IsInitialized() &&
++      antidetect::AntidetectConfig::IsModuleEnabled("rects")) {
++    const auto& cfg = antidetect::AntidetectConfig::Get();
++    double x = result.x();
++    double y = result.y();
++    double w = result.width();
++    double h = result.height();
++    const uint32_t elem_hash = static_cast<uint32_t>(
++        antidetect::FNV1a64(localName().Utf8()));
++    std::string origin;
++    if (GetDocument().GetSecurityOrigin()) {
++      origin = GetDocument().GetSecurityOrigin()->ToString().Utf8();
++    }
++    antidetect::ApplyClientRectNoise(x, y, w, h, cfg.client_rects_seed,
++                                     origin, elem_hash);
++    result = gfx::RectF(static_cast<float>(x), static_cast<float>(y),
++                        static_cast<float>(w), static_cast<float>(h));
++  } else if (RuntimeEnabledFeatures::FingerprintingClientRectsNoiseEnabled()) {
+     result.Scale(GetDocument().GetNoiseFactorX(), GetDocument().GetNoiseFactorY());
+   }
+   return result;

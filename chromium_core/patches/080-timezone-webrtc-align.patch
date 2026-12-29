@@ -1,0 +1,70 @@
+# Copyright 2026 The Antidetect Chromium Authors
+# SPDX-License-Identifier: BSD-3-Clause
+#
+# Patch 080: Align ICU/Intl/Date timezone via SetTimeZoneOverride and filter RFC1918 WebRTC ICE candidates (Chromium 158.0.8127.107).
+
+diff --git a/third_party/blink/renderer/core/timezone/timezone_controller.cc b/third_party/blink/renderer/core/timezone/timezone_controller.cc
+--- a/third_party/blink/renderer/core/timezone/timezone_controller.cc
++++ b/third_party/blink/renderer/core/timezone/timezone_controller.cc
+@@ -3,6 +3,8 @@
+ // found in the LICENSE file.
+ 
+ #include "third_party/blink/renderer/core/timezone/timezone_controller.h"
++
++#include "components/antidetect/antidetect_config.h"
+ 
+ #include "base/command_line.h"
+ #include "base/feature_list.h"
+@@ -117,6 +119,13 @@
+   Platform::Current()->GetBrowserInterfaceBroker()->GetInterface(
+       monitor.BindNewPipeAndPassReceiver());
+   monitor->AddClient(instance().receiver_.BindNewPipeAndPassRemote());
++  if (antidetect::AntidetectConfig::IsInitialized() &&
++      antidetect::AntidetectConfig::IsModuleEnabled("timezone")) {
++    const auto& cfg = antidetect::AntidetectConfig::Get();
++    if (!cfg.timezone.empty()) {
++      SetTimeZoneOverride(String::FromUtf8(cfg.timezone));
++    }
++  }
+ }
+ 
+ // static
+diff --git a/third_party/blink/renderer/modules/peerconnection/rtc_peer_connection.cc b/third_party/blink/renderer/modules/peerconnection/rtc_peer_connection.cc
+--- a/third_party/blink/renderer/modules/peerconnection/rtc_peer_connection.cc
++++ b/third_party/blink/renderer/modules/peerconnection/rtc_peer_connection.cc
+@@ -29,6 +29,8 @@
+  */
+ 
+ #include "third_party/blink/renderer/modules/peerconnection/rtc_peer_connection.h"
++
++#include "components/antidetect/antidetect_config.h"
+ 
+ #include <algorithm>
+ #include <cstddef>
+@@ -2619,6 +2621,26 @@
+   DCHECK(!closed_);
+   DCHECK(GetExecutionContext()->IsContextThread());
+   DCHECK(platform_candidate);
++  if (antidetect::AntidetectConfig::IsInitialized() &&
++      antidetect::AntidetectConfig::IsModuleEnabled("webrtc")) {
++    const std::string cand = platform_candidate->Candidate().Utf8();
++    bool is_rfc1918 =
++        cand.find(" 10.") != std::string::npos ||
++        cand.find(" 192.168.") != std::string::npos ||
++        cand.find(" 169.254.") != std::string::npos;
++    if (!is_rfc1918) {
++      for (int second = 16; second <= 31; ++second) {
++        if (cand.find(" 172." + std::to_string(second) + ".") !=
++            std::string::npos) {
++          is_rfc1918 = true;
++          break;
++        }
++      }
++    }
++    if (is_rfc1918) {
++      return;
++    }
++  }
+   RTCIceCandidate* ice_candidate = RTCIceCandidate::Create(platform_candidate);
+   MaybeDispatchEvent(RTCPeerConnectionIceEvent::Create(ice_candidate));
+ }

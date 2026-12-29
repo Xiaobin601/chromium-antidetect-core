@@ -1,0 +1,98 @@
+# Copyright 2026 The Antidetect Chromium Authors
+# SPDX-License-Identifier: BSD-3-Clause
+#
+# Patch 001: Add components/antidetect/BUILD.gn and wire into Chromium 158.0.8127.107 GN graph.
+
+diff --git a/components/antidetect/BUILD.gn b/components/antidetect/BUILD.gn
+new file mode 100644
+--- /dev/null
++++ b/components/antidetect/BUILD.gn
+@@ -0,0 +1,22 @@
++# Copyright 2026 The Antidetect Chromium Authors
++# Use of this source code is governed by a BSD-3-Clause license.
++
++static_library("antidetect") {
++  sources = [
++    "antidetect_config.cc",
++    "antidetect_config.h",
++    "antidetect_noise.cc",
++    "antidetect_noise.h",
++    "antidetect_prng.h",
++    "antidetect_switches.cc",
++    "antidetect_switches.h",
++  ]
++
++  public_deps = [
++    "//base",
++  ]
++
++  configs += [
++    "//build/config/compiler:wexit_time_destructors",
++  ]
++}
+diff --git a/content/browser/BUILD.gn b/content/browser/BUILD.gn
+--- a/content/browser/BUILD.gn
++++ b/content/browser/BUILD.gn
+@@ -159,6 +159,7 @@
+     "//cc/paint",
+     "//components/back_forward_cache:enum",
+     "//components/browsing_data/core:cookie_or_cache_deletion_choice",
++    "//components/antidetect",
+     "//components/cbor",
+     "//components/discardable_memory/common",
+     "//components/discardable_memory/service",
+diff --git a/content/app/BUILD.gn b/content/app/BUILD.gn
+--- a/content/app/BUILD.gn
++++ b/content/app/BUILD.gn
+@@ -68,6 +68,7 @@
+ 
+   configs += extra_configs
+   deps = content_app_deps + [
++           "//components/antidetect",
+            "//components/power_monitor",
+            "//content/browser",
+            "//content/gpu:gpu_sources",
+diff --git a/components/embedder_support/BUILD.gn b/components/embedder_support/BUILD.gn
+--- a/components/embedder_support/BUILD.gn
++++ b/components/embedder_support/BUILD.gn
+@@ -58,6 +58,7 @@
+   deps = [
+     ":embedder_support",
+     "//build:branding_buildflags",
++    "//components/antidetect",
+     "//components/version_info",
+     "//net",
+     "//third_party/blink/public/common:headers",
+diff --git a/third_party/blink/renderer/core/BUILD.gn b/third_party/blink/renderer/core/BUILD.gn
+--- a/third_party/blink/renderer/core/BUILD.gn
++++ b/third_party/blink/renderer/core/BUILD.gn
+@@ -372,6 +372,7 @@
+     ":core_hot",
+     ":font_resource_header",
+     "//cc",
++    "//components/antidetect",
+     "//skia",
+     "//third_party/blink/public/mojom:mojom_core_blink",
+     "//third_party/blink/renderer/bindings:buildflags",
+diff --git a/third_party/blink/renderer/modules/BUILD.gn b/third_party/blink/renderer/modules/BUILD.gn
+--- a/third_party/blink/renderer/modules/BUILD.gn
++++ b/third_party/blink/renderer/modules/BUILD.gn
+@@ -207,6 +207,7 @@
+     ":make_modules_generated",
+     "//build:android_buildflags",
+     "//cc",
++    "//components/antidetect",
+     "//components/webrtc:thread_wrapper",
+     "//gin",
+     "//net",
+diff --git a/third_party/blink/renderer/platform/BUILD.gn b/third_party/blink/renderer/platform/BUILD.gn
+--- a/third_party/blink/renderer/platform/BUILD.gn
++++ b/third_party/blink/renderer/platform/BUILD.gn
+@@ -1877,6 +1877,7 @@
+     "//build:chromecast_buildflags",
+     "//cc",
+     "//cc/mojo_embedder",
++    "//components/antidetect",
+     "//components/input",
+     "//components/language_detection/content/common",
+     "//components/language_detection/content/common:common_blink",

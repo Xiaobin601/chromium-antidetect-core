@@ -1,0 +1,235 @@
+# Copyright 2026 The Antidetect Chromium Authors
+# SPDX-License-Identifier: BSD-3-Clause
+#
+# Automated 6-shard chained cloud build for Chromium 158 (macOS Intel x86_64)
+# on GitHub Actions `macos-15-intel` (free on public repositories).
+# Stores incremental `out/Release` checkpoints as <=1.8 GiB zstd parts on a
+# temporary prerelease (`CACHE_TAG`) and publishes the final
+# `ChromiumAntidetect-macos-x64.tar.gz` + `.sha256` to `RELEASE_TAG`.
+
+name: Build Chromium 158 Sharded (macOS x64)
+
+on:
+  workflow_dispatch:
+    inputs:
+      patch_track:
+        description: "Patch series track"
+        required: true
+        default: "clearcote-macos"
+        type: choice
+        options:
+          - clearcote-macos
+          - custom-native
+      chromium_version:
+        description: "Chromium 158 version"
+        required: true
+        default: "158.0.8127.107"
+        type: string
+      ug_tag:
+        description: "ungoogled-chromium tag"
+        required: true
+        default: "158.0.8127.107-1"
+        type: string
+      ug_macos_tag:
+        description: "ungoogled-chromium-macos tag"
+        required: true
+        default: "158.0.8127.88-1.1"
+        type: string
+      clearcote_sha:
+        description: "Optional pinned clearcote-browser commit SHA (blank = resolve HEAD in prepare)"
+        required: false
+        default: ""
+        type: string
+      cache_tag:
+        description: "Temporary prerelease tag for incremental out/Release parts"
+        required: true
+        default: "ci-cache-cr158-clearcote-macos"
+        type: string
+      release_tag:
+        description: "Final release tag for ChromiumAntidetect-macos-x64.tar.gz"
+        required: true
+        default: "cr158-clearcote-macos-x64"
+        type: string
+      build_jobs:
+        description: "Parallel ninja jobs (4 recommended for 4-core / 14 GiB runner)"
+        required: true
+        default: "4"
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: chromium-sharded-macos-x64-${{ inputs.release_tag || 'default' }}
+  cancel-in-progress: false
+
+env:
+  CHROMIUM_VERSION: ${{ inputs.chromium_version || '158.0.8127.107' }}
+  UG_TAG: ${{ inputs.ug_tag || '158.0.8127.107-1' }}
+  UG_MACOS_TAG: ${{ inputs.ug_macos_tag || '158.0.8127.88-1.1' }}
+  PATCH_TRACK: ${{ inputs.patch_track || 'clearcote-macos' }}
+  CACHE_TAG: ${{ inputs.cache_tag || 'ci-cache-cr158-clearcote-macos' }}
+  RELEASE_TAG: ${{ inputs.release_tag || 'cr158-clearcote-macos-x64' }}
+  BUILD_JOBS: ${{ inputs.build_jobs || '4' }}
+
+jobs:
+  prepare:
+    name: Pin upstream commit SHA
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      clearcote_sha: ${{ steps.pin.outputs.clearcote_sha }}
+    steps:
+      - name: Resolve Clearcote commit SHA
+        id: pin
+        run: |
+          set -euo pipefail
+          SHA="${{ inputs.clearcote_sha || '' }}"
+          if [ -z "${SHA}" ]; then
+            SHA="$(git ls-remote https://github.com/clearcotelabs/clearcote-browser.git HEAD | awk '{print $1}')"
+          fi
+          echo "Pinned clearcote_sha=${SHA}"
+          echo "clearcote_sha=${SHA}" >> "${GITHUB_OUTPUT}"
+
+  shard-1:
+    name: Build Shard 1/6 (macOS x64)
+    needs: prepare
+    runs-on: macos-15-intel
+    timeout-minutes: 360
+    outputs:
+      status: ${{ steps.run.outputs.status }}
+    env:
+      GH_TOKEN: ${{ github.token }}
+      SHARD_INDEX: "1"
+      CLEARCOTE_SHA: ${{ needs.prepare.outputs.clearcote_sha }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: run
+        run: bash chromium_core/ci/run_macos_shard.sh
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: shard-1-logs
+          retention-days: 14
+          if-no-files-found: ignore
+          path: shard_logs/
+
+  shard-2:
+    name: Build Shard 2/6 (macOS x64)
+    needs: [prepare, shard-1]
+    if: needs.shard-1.outputs.status == 'running'
+    runs-on: macos-15-intel
+    timeout-minutes: 360
+    outputs:
+      status: ${{ steps.run.outputs.status }}
+    env:
+      GH_TOKEN: ${{ github.token }}
+      SHARD_INDEX: "2"
+      CLEARCOTE_SHA: ${{ needs.prepare.outputs.clearcote_sha }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: run
+        run: bash chromium_core/ci/run_macos_shard.sh
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: shard-2-logs
+          retention-days: 14
+          if-no-files-found: ignore
+          path: shard_logs/
+
+  shard-3:
+    name: Build Shard 3/6 (macOS x64)
+    needs: [prepare, shard-2]
+    if: needs.shard-2.outputs.status == 'running'
+    runs-on: macos-15-intel
+    timeout-minutes: 360
+    outputs:
+      status: ${{ steps.run.outputs.status }}
+    env:
+      GH_TOKEN: ${{ github.token }}
+      SHARD_INDEX: "3"
+      CLEARCOTE_SHA: ${{ needs.prepare.outputs.clearcote_sha }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: run
+        run: bash chromium_core/ci/run_macos_shard.sh
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: shard-3-logs
+          retention-days: 14
+          if-no-files-found: ignore
+          path: shard_logs/
+
+  shard-4:
+    name: Build Shard 4/6 (macOS x64)
+    needs: [prepare, shard-3]
+    if: needs.shard-3.outputs.status == 'running'
+    runs-on: macos-15-intel
+    timeout-minutes: 360
+    outputs:
+      status: ${{ steps.run.outputs.status }}
+    env:
+      GH_TOKEN: ${{ github.token }}
+      SHARD_INDEX: "4"
+      CLEARCOTE_SHA: ${{ needs.prepare.outputs.clearcote_sha }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: run
+        run: bash chromium_core/ci/run_macos_shard.sh
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: shard-4-logs
+          retention-days: 14
+          if-no-files-found: ignore
+          path: shard_logs/
+
+  shard-5:
+    name: Build Shard 5/6 (macOS x64)
+    needs: [prepare, shard-4]
+    if: needs.shard-4.outputs.status == 'running'
+    runs-on: macos-15-intel
+    timeout-minutes: 360
+    outputs:
+      status: ${{ steps.run.outputs.status }}
+    env:
+      GH_TOKEN: ${{ github.token }}
+      SHARD_INDEX: "5"
+      CLEARCOTE_SHA: ${{ needs.prepare.outputs.clearcote_sha }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: run
+        run: bash chromium_core/ci/run_macos_shard.sh
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: shard-5-logs
+          retention-days: 14
+          if-no-files-found: ignore
+          path: shard_logs/
+
+  shard-6:
+    name: Build Shard 6/6 (macOS x64)
+    needs: [prepare, shard-5]
+    if: needs.shard-5.outputs.status == 'running'
+    runs-on: macos-15-intel
+    timeout-minutes: 360
+    outputs:
+      status: ${{ steps.run.outputs.status }}
+    env:
+      GH_TOKEN: ${{ github.token }}
+      SHARD_INDEX: "6"
+      CLEARCOTE_SHA: ${{ needs.prepare.outputs.clearcote_sha }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: run
+        run: bash chromium_core/ci/run_macos_shard.sh
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: shard-6-logs
+          retention-days: 14
+          if-no-files-found: ignore
+          path: shard_logs/

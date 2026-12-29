@@ -1,0 +1,160 @@
+# Copyright 2026 The Antidetect Chromium Authors
+# SPDX-License-Identifier: BSD-3-Clause
+#
+# Patch 000: Define antidetect CLI switches and propagate across processes (rebased on Chromium 158.0.8127.107).
+
+diff --git a/components/antidetect/antidetect_switches.h b/components/antidetect/antidetect_switches.h
+new file mode 100644
+--- /dev/null
++++ b/components/antidetect/antidetect_switches.h
+@@ -0,0 +1,24 @@
++// Copyright 2026 The Antidetect Chromium Authors
++// Use of this source code is governed by a BSD-3-Clause license.
++
++#ifndef COMPONENTS_ANTIDETECT_ANTIDETECT_SWITCHES_H_
++#define COMPONENTS_ANTIDETECT_ANTIDETECT_SWITCHES_H_
++
++#include <cstddef>
++
++namespace antidetect::switches {
++
++extern const char kAntidetectConfig[];
++extern const char kFingerprint[];
++extern const char kFingerprintPlatform[];
++extern const char kFingerprintBrand[];
++extern const char kFingerprintHardwareConcurrency[];
++extern const char kAntidetectDisable[];
++extern const char kAntidetectTimezone[];
++
++extern const char* const kPropagatedSwitches[];
++extern const size_t kPropagatedSwitchesCount;
++
++}  // namespace antidetect::switches
++
++#endif  // COMPONENTS_ANTIDETECT_ANTIDETECT_SWITCHES_H_
+diff --git a/components/antidetect/antidetect_switches.cc b/components/antidetect/antidetect_switches.cc
+new file mode 100644
+--- /dev/null
++++ b/components/antidetect/antidetect_switches.cc
+@@ -0,0 +1,31 @@
++// Copyright 2026 The Antidetect Chromium Authors
++// Use of this source code is governed by a BSD-3-Clause license.
++
++#include "components/antidetect/antidetect_switches.h"
++
++#include <iterator>
++
++namespace antidetect::switches {
++
++const char kAntidetectConfig[] = "antidetect-config";
++const char kFingerprint[] = "fingerprint";
++const char kFingerprintPlatform[] = "fingerprint-platform";
++const char kFingerprintBrand[] = "fingerprint-brand";
++const char kFingerprintHardwareConcurrency[] =
++    "fingerprint-hardware-concurrency";
++const char kAntidetectDisable[] = "antidetect-disable";
++const char kAntidetectTimezone[] = "timezone";
++
++const char* const kPropagatedSwitches[] = {
++    kAntidetectConfig,
++    kFingerprint,
++    kFingerprintPlatform,
++    kFingerprintBrand,
++    kFingerprintHardwareConcurrency,
++    kAntidetectDisable,
++    kAntidetectTimezone,
++};
++
++const size_t kPropagatedSwitchesCount = std::size(kPropagatedSwitches);
++
++}  // namespace antidetect::switches
+diff --git a/content/browser/renderer_host/render_process_host_impl.cc b/content/browser/renderer_host/render_process_host_impl.cc
+--- a/content/browser/renderer_host/render_process_host_impl.cc
++++ b/content/browser/renderer_host/render_process_host_impl.cc
+@@ -73,6 +73,7 @@
+ #include "base/tracing/protos/chrome_track_event.pbzero.h"
+ #include "build/build_config.h"
+ #include "cc/base/switches.h"
++#include "components/antidetect/antidetect_switches.h"
+ #include "components/embedder_support/switches.h"
+ #include "components/input/features.h"
+ #include "components/input/utils.h"
+@@ -4100,6 +4101,13 @@
+   };
+   renderer_cmd->CopySwitchesFrom(browser_cmd, kSwitchNames);
+ 
++  for (size_t i = 0; i < antidetect::switches::kPropagatedSwitchesCount; ++i) {
++    const char* sw = antidetect::switches::kPropagatedSwitches[i];
++    if (browser_cmd.HasSwitch(sw)) {
++      renderer_cmd->AppendSwitchNative(sw, browser_cmd.GetSwitchValueNative(sw));
++    }
++  }
++
+   // Propagate WebNN switches needed by backends that run in the renderer.
+   renderer_cmd->CopySwitchesFrom(
+       browser_cmd, switches::GetWebNNSwitchesForRendererProcess());
+diff --git a/content/browser/child_process_launcher_helper.cc b/content/browser/child_process_launcher_helper.cc
+--- a/content/browser/child_process_launcher_helper.cc
++++ b/content/browser/child_process_launcher_helper.cc
+@@ -22,6 +22,7 @@
+ #include "base/task/single_thread_task_runner_thread_mode.h"
+ #include "base/task/task_traits.h"
+ #include "build/build_config.h"
++#include "components/antidetect/antidetect_switches.h"
+ #include "components/tracing/common/tracing_switches.h"
+ #include "components/variations/active_field_trials.h"
+ #include "content/browser/child_process_launcher.h"
+@@ -265,6 +266,19 @@
+         base::NotFatalUntil::M160);
+ 
+   BeforeLaunchOnClientThread();
++
++  if (command_line_) {
++    const base::CommandLine& browser_cmd =
++        *base::CommandLine::ForCurrentProcess();
++    for (size_t i = 0; i < antidetect::switches::kPropagatedSwitchesCount;
++         ++i) {
++      const char* sw = antidetect::switches::kPropagatedSwitches[i];
++      if (browser_cmd.HasSwitch(sw)) {
++        command_line_->AppendSwitchNative(
++            sw, browser_cmd.GetSwitchValueNative(sw));
++      }
++    }
++  }
+ 
+   GetProcessLauncherTaskRunner()->PostTask(
+       FROM_HERE,
+diff --git a/content/app/content_main_runner_impl.cc b/content/app/content_main_runner_impl.cc
+--- a/content/app/content_main_runner_impl.cc
++++ b/content/app/content_main_runner_impl.cc
+@@ -48,6 +48,8 @@
+ #include "base/rand_util.h"
+ #include "base/strings/string_number_conversions.h"
+ #include "base/strings/string_util.h"
++#include "components/antidetect/antidetect_config.h"
++#include "components/antidetect/antidetect_switches.h"
+ #include "base/task/execution_fence.h"
+ #include "base/task/single_thread_task_runner.h"
+ #include "base/task/thread_pool/environment_config.h"
+@@ -863,6 +865,21 @@
+   std::string process_type =
+       command_line.GetSwitchValueASCII(switches::kProcessType);
+ 
++  if (command_line.HasSwitch(antidetect::switches::kAntidetectConfig)) {
++    const std::string cfg_path = command_line.GetSwitchValueASCII(
++        antidetect::switches::kAntidetectConfig);
++    std::string init_error;
++    antidetect::AntidetectConfig::InitializeFromFile(cfg_path, &init_error);
++  } else if (command_line.HasSwitch(antidetect::switches::kFingerprint)) {
++    uint32_t seed = 0;
++    if (base::StringToUint(
++            command_line.GetSwitchValueASCII(
++                antidetect::switches::kFingerprint),
++            &seed)) {
++      antidetect::AntidetectConfig::InitializeFromSeed(seed);
++    }
++  }
++
+ #if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS)
+   // Must run while the process is still single-threaded, i.e. before the
+   // thread pool (and, in Chrome, the stack sampling profiler) is created below.

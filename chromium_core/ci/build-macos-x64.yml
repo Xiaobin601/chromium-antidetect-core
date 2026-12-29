@@ -1,0 +1,387 @@
+# Copyright 2026 The Antidetect Chromium Authors
+# SPDX-License-Identifier: BSD-3-Clause
+#
+# GitHub Actions cloud build pipeline for Chromium 158 (macOS Intel x86_64).
+# Uses ungoogled-chromium's pinned ~1.5 GB lite source tarball (instead of a
+# 45 GB full git checkout) and pre-built LLVM/Rust toolchains so the pipeline
+# fits cleanly on GitHub macos-15-intel runners.
+
+name: Build Chromium 158 Antidetect (macOS x64)
+
+on:
+  workflow_dispatch:
+    inputs:
+      chromium_version:
+        description: "Chromium 158 release tag (pinned to ungoogled-chromium)"
+        required: true
+        default: "158.0.8127.107"
+        type: string
+      ug_tag:
+        description: "ungoogled-chromium tag matching chromium_version"
+        required: true
+        default: "158.0.8127.107-1"
+        type: string
+      ug_macos_tag:
+        description: "ungoogled-chromium-macos toolchain tag"
+        required: true
+        default: "158.0.8127.88-1.1"
+        type: string
+      use_partitioned_build:
+        description: "Pause before 6h limit so artifact can be resumed (for slow runners)"
+        required: false
+        default: false
+        type: boolean
+      resume_artifact_name:
+        description: "Optional artifact name containing partial build_src.tar.zst"
+        required: false
+        default: ""
+        type: string
+      patch_track:
+        description: "Patch series track: probe-only | clearcote-macos | custom-native"
+        required: true
+        default: "probe-only"
+        type: choice
+        options:
+          - probe-only
+          - clearcote-macos
+          - custom-native
+      run_native_tests:
+        description: "Run C++17 native core unit tests before Chromium sync"
+        required: false
+        default: true
+        type: boolean
+
+concurrency:
+  group: chromium-antidetect-macos-x64-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CHROMIUM_VERSION: ${{ inputs.chromium_version || '158.0.8127.107' }}
+  UG_TAG: ${{ inputs.ug_tag || '158.0.8127.107-1' }}
+  UG_MACOS_TAG: ${{ inputs.ug_macos_tag || '158.0.8127.88-1.1' }}
+  PATCH_TRACK: ${{ inputs.patch_track || 'probe-only' }}
+
+jobs:
+  build-macos-x64:
+    runs-on: macos-15-intel
+    timeout-minutes: 360
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Inspect runner hardware, disk, and toolchain
+        run: |
+          set -euo pipefail
+          echo "=== BEFORE CLEANUP ==="
+          df -h
+          uname -a
+          sysctl -n machdep.cpu.brand_string hw.ncpu hw.memsize
+          clang++ --version
+          python3 --version
+          git --version
+
+      - name: Pre-flight C++17 native tests and patch series verification
+        run: |
+          set -euo pipefail
+          if [ "${{ inputs.run_native_tests || 'true' }}" = "true" ]; then
+            make -C chromium_core/native clean
+            make -C chromium_core/native test
+          fi
+          python3 chromium_core/scripts/apply_patches.py \
+            --patches-dir chromium_core/patches \
+            --verify-series \
+            --json | tee patch-series-verify.json
+
+      - name: Reclaim runner disk space and prepare Xcode
+        run: |
+          set -euo pipefail
+          date +%s > "${RUNNER_TEMP}/epoch_job_start.txt"
+          sudo mdutil -a -i off || true
+          ls -ld /Applications/Xcode*.app || true
+          TARGET_XCODE="$(python3 -c 'import glob, os, re
+          c = [p for p in glob.glob("/Applications/Xcode*.app") if not os.path.islink(p)]
+          p26 = [p for p in c if "Xcode_26" in p]
+          pool = p26 or c
+          key = lambda s: [int(x) if x.isdigit() else x for x in re.split(r"(\d+)", s)]
+          print(sorted(pool, key=key)[-1] if pool else "")')"
+          if [ -n "${TARGET_XCODE}" ]; then
+            echo "Selected Xcode: ${TARGET_XCODE}"
+            for x in /Applications/Xcode*.app; do
+              if [ "${x}" != "${TARGET_XCODE}" ] && [ ! -L "${x}" ]; then
+                sudo rm -rf "${x}" || true
+              fi
+            done
+            sudo xcode-select --switch "${TARGET_XCODE}" || true
+            sudo xcrun simctl delete all 2>/dev/null || true
+          fi
+          sudo rm -rf /Library/Developer/CoreSimulator/Volumes/* 2>/dev/null || true
+          sudo rm -rf "${ANDROID_HOME:-/nonexistent}" "${ANDROID_SDK_ROOT:-/nonexistent}" 2>/dev/null || true
+          sudo rm -rf /usr/local/share/dotnet /opt/ghc /usr/local/lib/android 2>/dev/null || true
+          brew cleanup --prune=all 2>/dev/null || true
+          echo "=== AFTER CLEANUP ==="
+          df -h
+
+      - name: Fetch optional partial build artifact for resumed build
+        if: ${{ (inputs.resume_artifact_name || '') != '' }}
+        uses: actions/download-artifact@v4
+        with:
+          name: ${{ inputs.resume_artifact_name }}
+          path: ${{ runner.temp }}/resume_artifact
+
+      - name: Fetch pinned ungoogled-chromium 158 lite tarball (1.5 GB)
+        run: |
+          set -euo pipefail
+          WORK_ROOT="${RUNNER_TEMP}/chromium_build"
+          mkdir -p "${WORK_ROOT}/download_cache" "${WORK_ROOT}/build/src"
+          cd "${WORK_ROOT}"
+
+          git clone --depth=1 --branch "${UG_TAG}" \
+            https://github.com/ungoogled-software/ungoogled-chromium.git ungoogled-chromium
+          git clone --depth=1 --branch "${UG_MACOS_TAG}" \
+            https://github.com/ungoogled-software/ungoogled-chromium-macos.git ungoogled-chromium-macos
+          git clone --depth=1 \
+            https://github.com/clearcotelabs/clearcote-browser.git clearcote-browser
+
+          if [ -f "${RUNNER_TEMP}/resume_artifact/build_src.tar.zst" ]; then
+            echo "Resuming from partial build archive..."
+            brew install zstd || true
+            zstd -dc "${RUNNER_TEMP}/resume_artifact/build_src.tar.zst" | tar -C "${WORK_ROOT}/build" -xf -
+            rm -rf "${RUNNER_TEMP}/resume_artifact"
+            echo "RESUMED_BUILD=true" >> "${GITHUB_ENV}"
+          else
+            python3 ungoogled-chromium/utils/downloads.py retrieve \
+              -c download_cache -i ungoogled-chromium/downloads.ini
+            python3 ungoogled-chromium/utils/downloads.py unpack \
+              -c download_cache -i ungoogled-chromium/downloads.ini -- build/src
+            rm -rf download_cache
+
+            python3 ungoogled-chromium/utils/prune_binaries.py \
+              build/src ungoogled-chromium/pruning.list
+            python3 ungoogled-chromium/utils/patches.py apply \
+              build/src ungoogled-chromium/patches ungoogled-chromium-macos/patches
+            echo "RESUMED_BUILD=false" >> "${GITHUB_ENV}"
+          fi
+
+          echo "WORK_ROOT=${WORK_ROOT}" >> "${GITHUB_ENV}"
+          echo "CHROMIUM_SRC=${WORK_ROOT}/build/src" >> "${GITHUB_ENV}"
+          echo "=== AFTER SOURCE UNPACK ==="
+          df -h
+          du -sh "${WORK_ROOT}/build/src"
+
+      - name: Stage native C++ core into src/components/antidetect
+        if: env.RESUMED_BUILD != 'true'
+        run: |
+          set -euo pipefail
+          TARGET_DIR="${CHROMIUM_SRC}/components/antidetect"
+          mkdir -p "${TARGET_DIR}"
+          for f in antidetect_prng.h antidetect_config.h antidetect_config.cc antidetect_noise.h antidetect_noise.cc; do
+            cp "chromium_core/native/${f}" "${TARGET_DIR}/${f}"
+          done
+          ls -la "${TARGET_DIR}"
+
+      - name: Probe patch compatibility against real Chromium 158.0.8127.107 source
+        if: env.RESUMED_BUILD != 'true'
+        run: |
+          set -euo pipefail
+          # 1. Dry-run our custom-native patch series (non-fatal in probe-only/clearcote-macos)
+          set +e
+          python3 chromium_core/scripts/apply_patches.py \
+            --patches-dir chromium_core/patches \
+            --chromium-src "${CHROMIUM_SRC}" \
+            --dry-run \
+            --json > patch-dry-run.json
+          CUSTOM_RC=$?
+          set -e
+          echo "custom-native dry-run rc=${CUSTOM_RC}"
+          cat patch-dry-run.json
+
+          # 2. Sequential apply test of Clearcote BSD-3-Clause non-Windows patch series on macOS tree
+          # (in probe-only we apply directly onto CHROMIUM_SRC to accurately test chained patches)
+          python3 - <<'PY' > clearcote-macos-probe.json
+          import json, os, subprocess
+          from pathlib import Path
+
+          work = Path(os.environ["WORK_ROOT"])
+          src = Path(os.environ["CHROMIUM_SRC"])
+          cc_patches = work / "clearcote-browser" / "patches"
+          skip_win = {
+              "900-windows-build-fixes.patch",
+              "901-windows-sdk-26100-build.patch",
+              "905-rc-invoked-guard.patch",
+              "965-ucrt-tanh-windows-persona.patch",
+              "968-webgl-precision-d3d11.patch",
+              "969-webgl-drop-d3d-impossible-extensions.patch",
+              "971-system-ui-font-windows-persona.patch",
+          }
+          series = [
+              ln.split("#", 1)[0].strip()
+              for ln in (cc_patches / "series").read_text(encoding="utf-8").splitlines()
+              if ln.split("#", 1)[0].strip()
+          ]
+          probe_mode = os.environ.get("PATCH_TRACK", "probe-only") == "probe-only"
+          results = []
+          applied_ok = 0
+          failed = []
+          for name in series:
+              if name in skip_win:
+                  results.append({"patch": name, "status": "skipped_windows_only"})
+                  continue
+              p = cc_patches / name
+              cmd = ["patch", "-p1", "--batch", "--no-backup-if-mismatch", "-d", str(src), "-i", str(p)]
+              if not probe_mode:
+                  cmd.insert(2, "--dry-run")
+              proc = subprocess.run(cmd, capture_output=True, text=True)
+              if proc.returncode == 0:
+                  applied_ok += 1
+                  results.append({"patch": name, "status": "ok"})
+              else:
+                  failed.append({"patch": name, "rc": proc.returncode, "output": (proc.stdout + "\n" + proc.stderr)[-500:]})
+                  results.append({"patch": name, "status": "conflict"})
+          print(json.dumps({
+              "mode": "sequential_apply" if probe_mode else "dry_run",
+              "total_series": len(series),
+              "skipped_windows": len(skip_win),
+              "applied_ok": applied_ok,
+              "failed_count": len(failed),
+              "failed": failed,
+          }, indent=2))
+          PY
+          cat clearcote-macos-probe.json
+
+      - name: Apply selected patch track (skipped in probe-only)
+        if: env.PATCH_TRACK != 'probe-only' && env.RESUMED_BUILD != 'true'
+        run: |
+          set -euo pipefail
+          if [ "${PATCH_TRACK}" = "custom-native" ]; then
+            python3 chromium_core/scripts/apply_patches.py \
+              --patches-dir chromium_core/patches \
+              --chromium-src "${CHROMIUM_SRC}" \
+              --apply \
+              --json | tee patch-apply.json
+          elif [ "${PATCH_TRACK}" = "clearcote-macos" ]; then
+            python3 - <<'PY' | tee patch-apply.json
+          import json, os, subprocess
+          from pathlib import Path
+          work = Path(os.environ["WORK_ROOT"])
+          src = Path(os.environ["CHROMIUM_SRC"])
+          cc_patches = work / "clearcote-browser" / "patches"
+          skip_win = {
+              "900-windows-build-fixes.patch",
+              "901-windows-sdk-26100-build.patch",
+              "905-rc-invoked-guard.patch",
+              "965-ucrt-tanh-windows-persona.patch",
+              "968-webgl-precision-d3d11.patch",
+              "969-webgl-drop-d3d-impossible-extensions.patch",
+              "971-system-ui-font-windows-persona.patch",
+          }
+          applied = []
+          for raw in (cc_patches / "series").read_text(encoding="utf-8").splitlines():
+              name = raw.split("#", 1)[0].strip()
+              if not name or name in skip_win:
+                  continue
+              subprocess.run(
+                  ["patch", "-p1", "--batch", "-d", str(src), "-i", str(cc_patches / name)],
+                  check=True,
+              )
+              applied.append(name)
+          print(json.dumps({"ok": True, "track": "clearcote-macos", "applied_count": len(applied)}, indent=2))
+          PY
+          fi
+
+      - name: Setup macOS x64 Chromium toolchain and compile (skipped in probe-only)
+        if: env.PATCH_TRACK != 'probe-only'
+        run: |
+          set -euo pipefail
+          brew install go ninja coreutils esbuild typescript --overwrite
+          pip3 install PySocks httplib2 --break-system-packages
+
+          cd "${CHROMIUM_SRC}"
+          if [ "${RESUMED_BUILD:-false}" != "true" ]; then
+            cd "${WORK_ROOT}/ungoogled-chromium-macos"
+            mkdir -p build
+            ln -sfn "${CHROMIUM_SRC}" build/src
+            ln -sfn "${WORK_ROOT}/ungoogled-chromium" ungoogled-chromium
+            mkdir -p "${CHROMIUM_SRC}/third_party/llvm-build/Release+Asserts" \
+                     "${CHROMIUM_SRC}/third_party/rust-toolchain/bin"
+            python3 retrieve_and_unpack_resource.py -p x86_64
+            rm -rf build/download_cache
+
+            cd "${CHROMIUM_SRC}"
+            mkdir -p out/Release
+            cat "${WORK_ROOT}/ungoogled-chromium/flags.gn" \
+                "${GITHUB_WORKSPACE}/chromium_core/config/args.macos_x64.gn" \
+                > out/Release/args.gn
+
+            # Fix ESBuild for devtools-frontend on both Intel (/usr/local) and Apple Silicon (/opt/homebrew)
+            ESBUILD_BIN="$(command -v esbuild)"
+            ESBUILD_VER="$("${ESBUILD_BIN}" --version)"
+            ESBUILD_MOD="${WORK_ROOT}/esbuild-node/node_modules/esbuild"
+            npm install --prefix "${WORK_ROOT}/esbuild-node" --no-save --package-lock=false \
+              --no-bin-links --ignore-scripts --omit=optional --no-audit --no-fund "esbuild@${ESBUILD_VER}"
+            rm -rf third_party/devtools-frontend/src/node_modules/esbuild
+            cp -R "${ESBUILD_MOD}" third_party/devtools-frontend/src/node_modules/esbuild
+
+            CXX=clang++ ./tools/gn/bootstrap/bootstrap.py -o out/Release/gn --skip-generate-buildfiles
+            ./tools/rust/build_bindgen.py --skip-test
+            "${WORK_ROOT}/ungoogled-chromium-macos/build_crubit.sh"
+            ./out/Release/gn gen out/Release --fail-on-unused-args
+          fi
+
+          if command -v autoninja >/dev/null 2>&1; then
+            NINJA_CMD="autoninja -C out/Release chrome"
+          else
+            NINJA_CMD="ninja -C out/Release chrome"
+          fi
+          if [ "${{ inputs.use_partitioned_build || 'false' }}" = "true" ]; then
+            mkdir -p "${GITHUB_WORKSPACE}/dist"
+            brew install zstd || true
+            EPOCH_START="$(cat "${RUNNER_TEMP}/epoch_job_start.txt")"
+            REMAINING=$(( 360*60 - 45*60 - $(date +%s) + EPOCH_START ))
+            echo "Partitioned build time budget: ${REMAINING}s"
+            set +e
+            gtimeout -k 5m -s SIGTERM "${REMAINING}s" ${NINJA_CMD}
+            BUILD_RC=$?
+            set -e
+            if [ "${BUILD_RC}" -eq 124 ]; then
+              echo "BUILD_STATUS=running" >> "${GITHUB_ENV}"
+              tar -C "${WORK_ROOT}/build" -cf - src | zstd -10 -T0 -o "${GITHUB_WORKSPACE}/dist/build_src.tar.zst"
+              exit 0
+            elif [ "${BUILD_RC}" -ne 0 ]; then
+              exit "${BUILD_RC}"
+            fi
+            echo "BUILD_STATUS=finished" >> "${GITHUB_ENV}"
+          else
+            ${NINJA_CMD}
+            echo "BUILD_STATUS=finished" >> "${GITHUB_ENV}"
+          fi
+
+      - name: Package ChromiumAntidetect-macos-x64.tar.gz and SHA-256 checksum
+        if: env.PATCH_TRACK != 'probe-only' && env.BUILD_STATUS != 'running'
+        run: |
+          set -euo pipefail
+          OUT_DIR="${GITHUB_WORKSPACE}/dist"
+          mkdir -p "${OUT_DIR}"
+          APP_BUNDLE="${CHROMIUM_SRC}/out/Release/Chromium.app"
+          test -d "${APP_BUNDLE}"
+          "${APP_BUNDLE}/Contents/MacOS/Chromium" --version || true
+          tar -C "${CHROMIUM_SRC}/out/Release" -czf "${OUT_DIR}/ChromiumAntidetect-macos-x64.tar.gz" Chromium.app
+          cd "${OUT_DIR}"
+          shasum -a 256 ChromiumAntidetect-macos-x64.tar.gz > ChromiumAntidetect-macos-x64.tar.gz.sha256
+          ls -lh "${OUT_DIR}"
+          cat ChromiumAntidetect-macos-x64.tar.gz.sha256
+
+      - name: Upload build and probe artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: ChromiumAntidetect-macos-x64-${{ env.CHROMIUM_VERSION }}-${{ env.PATCH_TRACK }}
+          retention-days: 30
+          if-no-files-found: ignore
+          path: |
+            dist/ChromiumAntidetect-macos-x64.tar.gz
+            dist/ChromiumAntidetect-macos-x64.tar.gz.sha256
+            dist/build_src.tar.zst
+            patch-series-verify.json
+            patch-dry-run.json
+            clearcote-macos-probe.json
+            patch-apply.json

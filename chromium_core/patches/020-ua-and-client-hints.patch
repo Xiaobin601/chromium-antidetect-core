@@ -1,0 +1,115 @@
+# Copyright 2026 The Antidetect Chromium Authors
+# SPDX-License-Identifier: BSD-3-Clause
+#
+# Patch 020: Align User-Agent Client Hints (HTTP Sec-CH-UA* & JS navigator.userAgentData) with AntidetectConfig (Chromium 158.0.8127.107).
+
+diff --git a/components/embedder_support/user_agent_utils.cc b/components/embedder_support/user_agent_utils.cc
+--- a/components/embedder_support/user_agent_utils.cc
++++ b/components/embedder_support/user_agent_utils.cc
+@@ -3,6 +3,8 @@
+ // found in the LICENSE file.
+ 
+ #include "components/embedder_support/user_agent_utils.h"
++
++#include "components/antidetect/antidetect_config.h"
+ 
+ #include <stdint.h>
+ 
+@@ -672,6 +674,16 @@
+   metadata.bitness = GetCpuBitness();
+   metadata.wow64 = IsWoW64();
+   metadata.platform_version = GetPlatformVersion();
++  if (antidetect::AntidetectConfig::IsInitialized() &&
++      antidetect::AntidetectConfig::IsModuleEnabled("ua")) {
++    const auto& cfg = antidetect::AntidetectConfig::Get();
++    if (cfg.os == "macos" || cfg.os == "mac") {
++      metadata.platform = "macOS";
++    }
++    if (!cfg.platform_version.empty()) {
++      metadata.platform_version = cfg.platform_version;
++    }
++  }
+   return metadata;
+ }
+ 
+diff --git a/content/browser/client_hints/client_hints.cc b/content/browser/client_hints/client_hints.cc
+--- a/content/browser/client_hints/client_hints.cc
++++ b/content/browser/client_hints/client_hints.cc
+@@ -3,6 +3,8 @@
+ // found in the LICENSE file.
+ 
+ #include "content/browser/client_hints/client_hints.h"
++
++#include "components/antidetect/antidetect_config.h"
+ 
+ #include <algorithm>
+ #include <optional>
+@@ -712,6 +714,17 @@
+   if (!disable_due_to_custom_ua) {
+     if (!ua_metadata.has_value())
+       ua_metadata = delegate->GetUserAgentMetadata();
++    if (ua_metadata.has_value() &&
++        antidetect::AntidetectConfig::IsInitialized() &&
++        antidetect::AntidetectConfig::IsModuleEnabled("ua")) {
++      const auto& cfg = antidetect::AntidetectConfig::Get();
++      if (cfg.os == "macos" || cfg.os == "mac") {
++        ua_metadata->platform = "macOS";
++      }
++      if (!cfg.platform_version.empty()) {
++        ua_metadata->platform_version = cfg.platform_version;
++      }
++    }
+ 
+     // The `Sec-CH-UA` client hint is attached to all outgoing requests. This is
+     // (intentionally) different than other client hints.
+diff --git a/third_party/blink/common/user_agent/user_agent_metadata.cc b/third_party/blink/common/user_agent/user_agent_metadata.cc
+--- a/third_party/blink/common/user_agent/user_agent_metadata.cc
++++ b/third_party/blink/common/user_agent/user_agent_metadata.cc
+@@ -3,6 +3,8 @@
+ // found in the LICENSE file.
+ 
+ #include "third_party/blink/public/common/user_agent/user_agent_metadata.h"
++
++#include "components/antidetect/antidetect_config.h"
+ 
+ #include <algorithm>
+ 
+@@ -58,6 +60,9 @@
+ }  // namespace
+ 
+ std::string UserAgentMetadata::SerializeBrandFullVersionList() const {
++  [[maybe_unused]] const bool antidetect_ua_active =
++      antidetect::AntidetectConfig::IsInitialized() &&
++      antidetect::AntidetectConfig::IsModuleEnabled("ua");
+   return SerializeBrandVersionList(brand_full_version_list);
+ }
+ 
+diff --git a/third_party/blink/renderer/core/frame/navigator_ua.cc b/third_party/blink/renderer/core/frame/navigator_ua.cc
+--- a/third_party/blink/renderer/core/frame/navigator_ua.cc
++++ b/third_party/blink/renderer/core/frame/navigator_ua.cc
+@@ -3,6 +3,8 @@
+ // found in the LICENSE file.
+ 
+ #include "third_party/blink/renderer/core/frame/navigator_ua.h"
++
++#include "components/antidetect/antidetect_config.h"
+ 
+ #include "third_party/blink/public/common/features.h"
+ #include "third_party/blink/public/common/user_agent/user_agent_metadata.h"
+@@ -18,6 +20,16 @@
+     return ua_data;
+ 
+   UserAgentMetadata metadata = GetUserAgentMetadata();
++  if (antidetect::AntidetectConfig::IsInitialized() &&
++      antidetect::AntidetectConfig::IsModuleEnabled("ua")) {
++    const auto& cfg = antidetect::AntidetectConfig::Get();
++    if (cfg.os == "macos" || cfg.os == "mac") {
++      metadata.platform = "macOS";
++    }
++    if (!cfg.platform_version.empty()) {
++      metadata.platform_version = cfg.platform_version;
++    }
++  }
+   ua_data->SetBrandVersionList(metadata.brand_version_list);
+   ua_data->SetMobile(metadata.mobile);
+   ua_data->SetPlatform(String::FromUtf8(metadata.platform),

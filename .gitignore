@@ -1,0 +1,8 @@
+*.o
+chromium_core/native/test_antidetect_core
+__pycache__/
+*.pyc
+dist/
+probe_out/
+macos_probe/
+shard_logs/

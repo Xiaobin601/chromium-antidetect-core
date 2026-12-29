@@ -1,0 +1,498 @@
+# Copyright 2026 The Antidetect Chromium Authors
+# SPDX-License-Identifier: BSD-3-Clause
+#
+# Lightweight Chromium 158 compatibility probe & target-source snapshot pipeline.
+# Runs on ubuntu-latest (1x quota, fast) to:
+#   1. Run C++17 native unit tests and verify patch series syntax/integrity.
+#   2. Fetch pinned ungoogled-chromium 158.0.8127.107 lite tarball (~1.5 GB).
+#   3. Test ungoogled-chromium base + ungoogled-chromium-macos (158.0.8127.88-1.1)
+#      patch compatibility on the 158.0.8127.107 tree.
+#   4. Probe Clearcote BSD-3-Clause patch series compatibility (with & without
+#      ungoogled-chromium-windows overlay, skipping Windows-only patches on macOS).
+#   5. Dry-run chromium_core/patches/000..080 against the real Chromium 158 tree.
+#   6. Bundle exact target source files referenced by 000..080 (plus searches for
+#      any moved/renamed paths) into a tiny tarball artifact for local rebasing.
+#   7. Optionally run a ~1-minute macos-15-intel runner hardware/disk/Xcode probe.
+
+name: Probe Chromium 158 Compatibility
+
+on:
+  workflow_dispatch:
+    inputs:
+      chromium_version:
+        description: "Chromium 158 release tag (e.g. 158.0.8127.107)"
+        required: true
+        default: "158.0.8127.107"
+        type: string
+      ug_tag:
+        description: "ungoogled-chromium tag"
+        required: true
+        default: "158.0.8127.107-1"
+        type: string
+      ug_macos_tag:
+        description: "ungoogled-chromium-macos tag"
+        required: true
+        default: "158.0.8127.88-1.1"
+        type: string
+      ug_win_tag:
+        description: "ungoogled-chromium-windows tag (Clearcote unified tree overlay)"
+        required: true
+        default: "158.0.8127.107-1.1"
+        type: string
+      inspect_macos_runner:
+        description: "Also run a short macos-15-intel hardware/disk/Xcode spec probe"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+env:
+  CHROMIUM_VERSION: ${{ inputs.chromium_version || '158.0.8127.107' }}
+  UG_TAG: ${{ inputs.ug_tag || '158.0.8127.107-1' }}
+  UG_MACOS_TAG: ${{ inputs.ug_macos_tag || '158.0.8127.88-1.1' }}
+  UG_WIN_TAG: ${{ inputs.ug_win_tag || '158.0.8127.107-1.1' }}
+
+jobs:
+  probe-linux:
+    name: Source & Patch Compatibility Probe (ubuntu-latest)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Inspect runner disk and reclaim space
+        run: |
+          set -euo pipefail
+          echo "=== BEFORE CLEANUP ==="
+          df -h
+          nproc
+          free -h
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /opt/hostedtoolcache/CodeQL 2>/dev/null || true
+          echo "=== AFTER CLEANUP ==="
+          df -h
+
+      - name: Pre-flight native C++17 tests and patch series verification
+        run: |
+          set -euo pipefail
+          mkdir -p probe_out
+          CXX=g++ make -C chromium_core/native clean
+          CXX=g++ make -C chromium_core/native test
+          python3 chromium_core/scripts/apply_patches.py \
+            --patches-dir chromium_core/patches \
+            --verify-series \
+            --json > probe_out/patch-series-verify.json
+          cat probe_out/patch-series-verify.json
+
+      - name: Fetch pinned Chromium 158 source tarball and upstream patch repos
+        run: |
+          set -euo pipefail
+          WORK_ROOT="${RUNNER_TEMP}/chromium_probe"
+          mkdir -p "${WORK_ROOT}/download_cache" "${WORK_ROOT}/build/src"
+          cd "${WORK_ROOT}"
+
+          git clone --depth=1 --branch "${UG_TAG}" \
+            https://github.com/ungoogled-software/ungoogled-chromium.git ungoogled-chromium
+          git clone --depth=1 --branch "${UG_MACOS_TAG}" \
+            https://github.com/ungoogled-software/ungoogled-chromium-macos.git ungoogled-chromium-macos
+          git clone --depth=1 --branch "${UG_WIN_TAG}" \
+            https://github.com/ungoogled-software/ungoogled-chromium-windows.git ungoogled-chromium-windows
+          git clone --depth=1 \
+            https://github.com/clearcotelabs/clearcote-browser.git clearcote-browser
+
+          echo "clearcote_head=$(git -C clearcote-browser rev-parse HEAD)" > "${GITHUB_WORKSPACE}/probe_out/upstream-revs.txt"
+          echo "clearcote_upstream_revision=$(cat clearcote-browser/UPSTREAM_REVISION)" >> "${GITHUB_WORKSPACE}/probe_out/upstream-revs.txt"
+          echo "ug_tag=${UG_TAG}" >> "${GITHUB_WORKSPACE}/probe_out/upstream-revs.txt"
+          echo "ug_macos_tag=${UG_MACOS_TAG}" >> "${GITHUB_WORKSPACE}/probe_out/upstream-revs.txt"
+          echo "ug_win_tag=${UG_WIN_TAG}" >> "${GITHUB_WORKSPACE}/probe_out/upstream-revs.txt"
+
+          python3 ungoogled-chromium/utils/downloads.py retrieve \
+            -c download_cache -i ungoogled-chromium/downloads.ini
+          python3 ungoogled-chromium/utils/downloads.py unpack \
+            -c download_cache -i ungoogled-chromium/downloads.ini -- build/src
+          rm -rf download_cache
+
+          python3 ungoogled-chromium/utils/prune_binaries.py \
+            build/src ungoogled-chromium/pruning.list
+
+          echo "WORK_ROOT=${WORK_ROOT}" >> "${GITHUB_ENV}"
+          echo "CHROMIUM_SRC=${WORK_ROOT}/build/src" >> "${GITHUB_ENV}"
+          df -h
+          du -sh build/src
+
+      - name: Snapshot raw Chromium 158 target files and probe upstream/custom patches
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json
+          import os
+          import re
+          import shutil
+          import subprocess
+          import tarfile
+          from pathlib import Path
+
+          ws = Path(os.environ["GITHUB_WORKSPACE"])
+          out_dir = ws / "probe_out"
+          out_dir.mkdir(exist_ok=True)
+          work = Path(os.environ["WORK_ROOT"])
+          src = Path(os.environ["CHROMIUM_SRC"])
+          ug = work / "ungoogled-chromium"
+          ug_mac = work / "ungoogled-chromium-macos"
+          ug_win = work / "ungoogled-chromium-windows"
+          cc = work / "clearcote-browser"
+
+          def parse_patch_targets(patch_path: Path) -> list[str]:
+              targets = []
+              seen = set()
+              for line in patch_path.read_text(encoding="utf-8", errors="replace").splitlines():
+                  m = re.match(r"^(?:\+\+\+|---)\s+(?:[ab]/)?(\S+)", line)
+                  if m:
+                      p = m.group(1)
+                      if p == "/dev/null" or p in seen:
+                          continue
+                      seen.add(p)
+                      targets.append(p)
+              return targets
+
+          def read_series(series_file: Path) -> list[str]:
+              out = []
+              for raw in series_file.read_text(encoding="utf-8").splitlines():
+                  name = raw.split("#", 1)[0].strip()
+                  if name:
+                      out.append(name)
+              return out
+
+          def backup_files(paths: set[str], backup_root: Path) -> None:
+              if backup_root.exists():
+                  shutil.rmtree(backup_root)
+              backup_root.mkdir(parents=True)
+              existed = []
+              for rel in sorted(paths):
+                  fp = src / rel
+                  if fp.is_file():
+                      dest = backup_root / rel
+                      dest.parent.mkdir(parents=True, exist_ok=True)
+                      shutil.copy2(fp, dest)
+                      existed.append(rel)
+              (backup_root / "__existed__.json").write_text(
+                  json.dumps(sorted(existed)), encoding="utf-8"
+              )
+
+          def restore_files(paths: set[str], backup_root: Path) -> None:
+              existed = set(json.loads((backup_root / "__existed__.json").read_text(encoding="utf-8")))
+              for rel in sorted(paths):
+                  fp = src / rel
+                  bak = backup_root / rel
+                  if rel in existed:
+                      fp.parent.mkdir(parents=True, exist_ok=True)
+                      shutil.copy2(bak, fp)
+                  elif fp.exists():
+                      fp.unlink()
+
+          # 1. Snapshot exact vanilla files referenced by chromium_core/patches/000..080
+          #    PLUS extra header/context files useful for rebasing.
+          verify_data = json.loads((out_dir / "patch-series-verify.json").read_text(encoding="utf-8"))
+          custom_targets = sorted({t for p in verify_data["patches"] for t in p["targets"]})
+          extra_files = [
+              "chrome/VERSION",
+              "chrome/build/mac.pgo.txt",
+              "chrome/build/mac-arm.pgo.txt",
+              "third_party/blink/renderer/modules/canvas/canvas2d/base_rendering_context_2d.h",
+              "third_party/blink/renderer/platform/graphics/static_bitmap_image.h",
+              "third_party/blink/renderer/platform/graphics/image_data_buffer.h",
+              "third_party/blink/renderer/modules/webgl/webgl_rendering_context_base.h",
+              "third_party/blink/renderer/modules/webgl/webgl2_rendering_context_base.h",
+              "third_party/blink/renderer/core/frame/screen.h",
+              "third_party/blink/renderer/core/frame/navigator.h",
+              "third_party/blink/renderer/core/frame/navigator_ua.h",
+              "third_party/blink/renderer/core/frame/navigator_concurrent_hardware.h",
+              "third_party/blink/renderer/core/frame/navigator_device_memory.h",
+              "third_party/blink/renderer/core/frame/local_dom_window.h",
+              "third_party/blink/renderer/core/css/media_values.h",
+              "third_party/blink/renderer/core/dom/element.h",
+              "third_party/blink/renderer/core/timezone/timezone_controller.h",
+              "third_party/blink/renderer/modules/webaudio/audio_context.h",
+              "third_party/blink/renderer/modules/webaudio/offline_audio_context.h",
+              "third_party/blink/renderer/platform/fonts/font_cache.h",
+              "third_party/blink/renderer/modules/peerconnection/rtc_peer_connection.h",
+              "third_party/blink/renderer/core/inspector/main_thread_debugger.h",
+              "content/browser/renderer_host/render_process_host_impl.h",
+              "content/browser/child_process_launcher_helper.h",
+              "content/browser/devtools/protocol/target_handler.h",
+              "content/browser/client_hints/client_hints.h",
+              "components/embedder_support/user_agent_utils.h",
+          ]
+
+          manifest = {"existing": [], "missing": [], "renamed_candidates": {}}
+          with tarfile.open(out_dir / "chromium-158-targets-vanilla.tar.gz", "w:gz") as tf:
+              for rel in sorted(set(custom_targets) | set(extra_files)):
+                  fp = src / rel
+                  if fp.is_file():
+                      tf.add(fp, arcname=rel)
+                      manifest["existing"].append(rel)
+                  else:
+                      manifest["missing"].append(rel)
+                      if not rel.startswith("components/antidetect/"):
+                          parent = fp.parent
+                          stem = fp.name
+                          cands = []
+                          if parent.is_dir():
+                              cands = sorted(p.name for p in parent.iterdir() if stem.split(".")[0][:6] in p.name)[:20]
+                          manifest["renamed_candidates"][rel] = {
+                              "parent_exists": parent.is_dir(),
+                              "candidates": cands,
+                          }
+          (out_dir / "target-files-manifest.json").write_text(
+              json.dumps(manifest, indent=2), encoding="utf-8"
+          )
+
+          # 2. Apply ungoogled-chromium base patches onto src
+          base_proc = subprocess.run(
+              ["python3", str(ug / "utils" / "patches.py"), "apply", str(src), str(ug / "patches")],
+              capture_output=True, text=True
+          )
+          (out_dir / "ug-base-apply.json").write_text(json.dumps({
+              "rc": base_proc.returncode,
+              "stdout": base_proc.stdout[-4000:],
+              "stderr": base_proc.stderr[-4000:],
+          }, indent=2), encoding="utf-8")
+          if base_proc.returncode != 0:
+              raise RuntimeError(f"ungoogled-chromium base patch apply failed: {base_proc.stderr}")
+
+          # 3. Probe ungoogled-chromium-macos patches (158.0.8127.88-1.1) against 158.0.8127.107
+          ug_mac_series = read_series(ug_mac / "patches" / "series")
+          ug_mac_targets = set()
+          for name in ug_mac_series:
+              ug_mac_targets.update(parse_patch_targets(ug_mac / "patches" / name))
+          ug_mac_backup = work / "bak_ug_mac"
+          backup_files(ug_mac_targets, ug_mac_backup)
+          ug_mac_results = []
+          ug_mac_ok = 0
+          ug_mac_fail = []
+          for name in ug_mac_series:
+              proc = subprocess.run(
+                  ["patch", "-p1", "--batch", "--no-backup-if-mismatch", "-d", str(src), "-i", str(ug_mac / "patches" / name)],
+                  capture_output=True, text=True
+              )
+              if proc.returncode == 0:
+                  ug_mac_ok += 1
+                  ug_mac_results.append({"patch": name, "status": "ok"})
+              else:
+                  ug_mac_fail.append({"patch": name, "rc": proc.returncode, "output": (proc.stdout + "\n" + proc.stderr)[-800:]})
+                  ug_mac_results.append({"patch": name, "status": "conflict"})
+          (out_dir / "ug-macos-probe.json").write_text(json.dumps({
+              "ug_tag": os.environ["UG_TAG"],
+              "ug_macos_tag": os.environ["UG_MACOS_TAG"],
+              "total": len(ug_mac_series),
+              "ok": ug_mac_ok,
+              "failed_count": len(ug_mac_fail),
+              "failed": ug_mac_fail,
+          }, indent=2), encoding="utf-8")
+
+          # 4. Verify custom 000..080 dry-run, apply, and rollback on ug-base + ug-macos tree
+          ap_script = str(ws / "chromium_core" / "scripts" / "apply_patches.py")
+          pdir_arg = str(ws / "chromium_core" / "patches")
+          custom_dry = subprocess.run(
+              ["python3", ap_script, "--patches-dir", pdir_arg, "--chromium-src", str(src), "--dry-run", "--json"],
+              capture_output=True, text=True
+          )
+          (out_dir / "custom-native-dry-run.json").write_text(
+              custom_dry.stdout or json.dumps({"ok": False, "rc": custom_dry.returncode, "stderr": custom_dry.stderr}),
+              encoding="utf-8",
+          )
+          custom_apply = subprocess.run(
+              ["python3", ap_script, "--patches-dir", pdir_arg, "--chromium-src", str(src), "--apply", "--json"],
+              capture_output=True, text=True
+          )
+          (out_dir / "custom-native-apply.json").write_text(
+              custom_apply.stdout or json.dumps({"ok": False, "rc": custom_apply.returncode, "stderr": custom_apply.stderr}),
+              encoding="utf-8",
+          )
+          custom_rollback_data = {"ok": False, "skipped": True}
+          if custom_apply.returncode == 0:
+              custom_rb = subprocess.run(
+                  ["python3", ap_script, "--patches-dir", pdir_arg, "--chromium-src", str(src), "--rollback", "--json"],
+                  capture_output=True, text=True
+              )
+              custom_rollback_data = json.loads(custom_rb.stdout) if custom_rb.stdout.strip() else {"ok": False, "rc": custom_rb.returncode, "stderr": custom_rb.stderr}
+          (out_dir / "custom-native-rollback.json").write_text(
+              json.dumps(custom_rollback_data, indent=2), encoding="utf-8"
+          )
+
+          # Also capture post-ug-base+ug-macos versions of custom targets
+          with tarfile.open(out_dir / "chromium-158-targets-after-ug-macos.tar.gz", "w:gz") as tf:
+              for rel in sorted(set(custom_targets) | set(extra_files)):
+                  fp = src / rel
+                  if fp.is_file():
+                      tf.add(fp, arcname=rel)
+
+          # Helper to probe Clearcote series on current tree
+          def probe_clearcote(label: str, skip_set: set[str]) -> dict:
+              cc_series = read_series(cc / "patches" / "series")
+              cc_targets = set()
+              for name in cc_series:
+                  cc_targets.update(parse_patch_targets(cc / "patches" / name))
+              bak = work / f"bak_cc_{label}"
+              backup_files(cc_targets, bak)
+              ok_count = 0
+              skipped = []
+              failed = []
+              for name in cc_series:
+                  if name in skip_set:
+                      skipped.append(name)
+                      continue
+                  proc = subprocess.run(
+                      ["patch", "-p1", "--batch", "--no-backup-if-mismatch", "-d", str(src), "-i", str(cc / "patches" / name)],
+                      capture_output=True, text=True
+                  )
+                  if proc.returncode == 0:
+                      ok_count += 1
+                  else:
+                      failed.append({"patch": name, "rc": proc.returncode, "output": (proc.stdout + "\n" + proc.stderr)[-800:]})
+              restore_files(cc_targets, bak)
+              return {
+                  "track": label,
+                  "total": len(cc_series),
+                  "skipped_count": len(skipped),
+                  "ok": ok_count,
+                  "failed_count": len(failed),
+                  "failed": failed,
+              }
+
+          skip_win = {
+              "900-windows-build-fixes.patch",
+              "901-windows-sdk-26100-build.patch",
+              "905-rc-invoked-guard.patch",
+              "965-ucrt-tanh-windows-persona.patch",
+              "968-webgl-precision-d3d11.patch",
+              "969-webgl-drop-d3d-impossible-extensions.patch",
+              "971-system-ui-font-windows-persona.patch",
+          }
+
+          # 5a. Clearcote (non-Windows) on ug-base + ug-macos
+          cc_mac_no_ugw = probe_clearcote("ug_base_plus_ug_macos_skip_win", skip_win)
+          (out_dir / "clearcote-on-ug-macos.json").write_text(json.dumps(cc_mac_no_ugw, indent=2), encoding="utf-8")
+
+          # 5b. Clearcote (ALL patches) on ug-base + ug-macos + ug-win (filtered)
+          ugw_series = [
+              n for n in read_series(ug_win / "patches" / "series")
+              if "windows-fix-typescript-lib-dom.patch" not in n
+          ]
+          ugw_targets = set()
+          for name in ugw_series:
+              ugw_targets.update(parse_patch_targets(ug_win / "patches" / name))
+          ugw_bak = work / "bak_ugw"
+          backup_files(ugw_targets, ugw_bak)
+          ugw_ok = 0
+          ugw_fail = []
+          for name in ugw_series:
+              proc = subprocess.run(
+                  ["patch", "-p1", "--batch", "--no-backup-if-mismatch", "-d", str(src), "-i", str(ug_win / "patches" / name)],
+                  capture_output=True, text=True
+              )
+              if proc.returncode == 0:
+                  ugw_ok += 1
+              else:
+                  ugw_fail.append({"patch": name, "rc": proc.returncode, "output": (proc.stdout + "\n" + proc.stderr)[-600:]})
+          cc_with_ugw_all = probe_clearcote("ug_base_plus_ug_macos_plus_ugw_all", set())
+          cc_with_ugw_skip = probe_clearcote("ug_base_plus_ug_macos_plus_ugw_skip_win", skip_win)
+          restore_files(ugw_targets, ugw_bak)
+          restore_files(ug_mac_targets, ug_mac_backup)
+
+          (out_dir / "clearcote-with-ugw.json").write_text(json.dumps({
+              "ugw_applied_ok": ugw_ok,
+              "ugw_failed_count": len(ugw_fail),
+              "ugw_failed": ugw_fail,
+              "all_clearcote": cc_with_ugw_all,
+              "skip_win_clearcote": cc_with_ugw_skip,
+          }, indent=2), encoding="utf-8")
+
+          # 6. Check if chrome/build/mac.pgo.txt exists and what PGO profile it names
+          pgo_info = {}
+          for name in ("chrome/build/mac.pgo.txt", "chrome/build/mac-arm.pgo.txt"):
+              fp = src / name
+              pgo_info[name] = fp.read_text(encoding="utf-8").strip() if fp.is_file() else None
+          (out_dir / "summary.json").write_text(json.dumps({
+              "ug_base": "ok",
+              "ug_macos": {"ok": ug_mac_ok, "total": len(ug_mac_series), "failed_count": len(ug_mac_fail)},
+              "custom_targets_existing": len(manifest["existing"]),
+              "custom_targets_missing": manifest["missing"],
+              "custom_dry_run_ok": json.loads((out_dir / "custom-native-dry-run.json").read_text(encoding="utf-8")).get("ok", False),
+              "custom_apply_ok": json.loads((out_dir / "custom-native-apply.json").read_text(encoding="utf-8")).get("ok", False),
+              "custom_rollback_ok": custom_rollback_data.get("ok", False),
+              "clearcote_on_ug_macos": {k: cc_mac_no_ugw[k] for k in ("ok", "total", "skipped_count", "failed_count")},
+              "clearcote_with_ugw_all": {k: cc_with_ugw_all[k] for k in ("ok", "total", "skipped_count", "failed_count")},
+              "clearcote_with_ugw_skip_win": {k: cc_with_ugw_skip[k] for k in ("ok", "total", "skipped_count", "failed_count")},
+              "pgo_info": pgo_info,
+          }, indent=2), encoding="utf-8")
+          print((out_dir / "summary.json").read_text(encoding="utf-8"))
+          PY
+
+      - name: Upload probe reports and target source snapshots
+        uses: actions/upload-artifact@v4
+        with:
+          name: chromium-158-probe-${{ env.CHROMIUM_VERSION }}
+          retention-days: 14
+          path: probe_out/
+
+  inspect-macos-runner:
+    name: Inspect macos-15-intel Runner Specs
+    if: ${{ inputs.inspect_macos_runner == true }}
+    runs-on: macos-15-intel
+    timeout-minutes: 10
+    steps:
+      - name: Report CPU, RAM, disk before/after cleanup, and installed Xcodes
+        run: |
+          set -euo pipefail
+          mkdir -p macos_probe
+          {
+            echo "=== UNAME / OS ==="
+            uname -a
+            sw_vers
+            echo "=== CPU / RAM ==="
+            sysctl -n machdep.cpu.brand_string hw.physicalcpu hw.logicalcpu hw.memsize
+            echo "=== XCODES ==="
+            ls -ld /Applications/Xcode*.app || true
+            xcode-select -p || true
+            xcodebuild -version || true
+            echo "=== DISK BEFORE CLEANUP ==="
+            df -h
+            echo "=== BIG DIRS ==="
+            du -sh /Applications/Xcode*.app 2>/dev/null || true
+            du -sh "${ANDROID_HOME:-/nonexistent}" /usr/local/share/dotnet /opt/ghc /usr/local/lib/android 2>/dev/null || true
+          } | tee macos_probe/before.txt
+
+          sudo mdutil -a -i off || true
+          TARGET_XCODE="$(python3 -c 'import glob, re
+          c = [p for p in glob.glob("/Applications/Xcode*.app") if not __import__("os").path.islink(p)]
+          p26 = [p for p in c if "Xcode_26" in p]
+          pool = p26 or c
+          key = lambda s: [int(x) if x.isdigit() else x for x in re.split(r"(\d+)", s)]
+          print(sorted(pool, key=key)[-1] if pool else "")')"
+          echo "Keeping Xcode: ${TARGET_XCODE}" | tee macos_probe/after.txt
+          if [ -n "${TARGET_XCODE}" ]; then
+            for x in /Applications/Xcode*.app; do
+              if [ "${x}" != "${TARGET_XCODE}" ] && [ ! -L "${x}" ]; then
+                sudo rm -rf "${x}" || true
+              fi
+            done
+          fi
+          sudo rm -rf /Library/Developer/CoreSimulator/Volumes/* 2>/dev/null || true
+          sudo rm -rf "${ANDROID_HOME:-/nonexistent}" "${ANDROID_SDK_ROOT:-/nonexistent}" 2>/dev/null || true
+          sudo rm -rf /usr/local/share/dotnet /opt/ghc /usr/local/lib/android 2>/dev/null || true
+          brew cleanup --prune=all 2>/dev/null || true
+          {
+            echo "=== DISK AFTER CLEANUP ==="
+            df -h
+          } | tee -a macos_probe/after.txt
+
+      - name: Upload macOS runner spec report
+        uses: actions/upload-artifact@v4
+        with:
+          name: macos-15-intel-runner-specs
+          retention-days: 14
+          path: macos_probe/

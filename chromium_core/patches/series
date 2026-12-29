@@ -1,0 +1,10 @@
+000-antidetect-switches.patch
+001-antidetect-core-gn.patch
+010-cdp-webdriver-stealth.patch
+020-ua-and-client-hints.patch
+030-hardware-specs.patch
+040-screen-window-dpr.patch
+050-canvas-idempotent-noise.patch
+060-webgl-macos-coherence.patch
+070-audio-fonts-rects.patch
+080-timezone-webrtc-align.patch
