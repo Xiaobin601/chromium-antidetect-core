@@ -28,7 +28,7 @@ CLEARCOTE_SHA="${CLEARCOTE_SHA:?CLEARCOTE_SHA required}"
 CACHE_TAG="${CACHE_TAG:-ci-cache-cr158-clearcote-macos}"
 RELEASE_TAG="${RELEASE_TAG:-cr158-clearcote-macos-x64}"
 BUILD_JOBS="${BUILD_JOBS:-4}"
-SAFETY_MARGIN_MIN="${SAFETY_MARGIN_MIN:-30}"
+SAFETY_MARGIN_MIN="${SAFETY_MARGIN_MIN:-20}"
 GO_VERSION="1.27.5"
 FIXED_EPOCH=1767225600  # 2026-01-01T00:00:00Z
 
@@ -291,8 +291,36 @@ PY
         chmod +x "${SRC}/third_party/rust-toolchain/crubit/bin/cc_bindings_from_rs"
         gtouch -d "@${FIXED_EPOCH}" "${SRC}/third_party/rust-toolchain/crubit/bin/cc_bindings_from_rs" 2>/dev/null || true
       fi
+      mkdir -p "${SRC}/third_party/rust-toolchain/bin"
+      if [ -f "${SRC}/out/Release/.cached_bindgen" ]; then
+        cp -p "${SRC}/out/Release/.cached_bindgen" \
+              "${SRC}/third_party/rust-toolchain/bin/bindgen"
+        echo "=== Restored bindgen from cache ==="
+      else
+        echo "=== Rebuilding missing bindgen for resumed shard ==="
+        ./tools/rust/build_bindgen.py --skip-test
+        rm -rf "${SRC}/third_party/rust-toolchain-intermediate"
+        cp -p "${SRC}/third_party/rust-toolchain/bin/bindgen" \
+              "${SRC}/out/Release/.cached_bindgen"
+      fi
+      chmod +x "${SRC}/third_party/rust-toolchain/bin/bindgen"
+      gtouch -d "@${FIXED_EPOCH}" "${SRC}/third_party/rust-toolchain/bin/bindgen" \
+            "${SRC}/out/Release/.cached_bindgen" 2>/dev/null || true
+      python3 - "${TSC_BIN}" "${FIXED_EPOCH}" <<'PY'
+import os, sys
+p = os.path.realpath(sys.argv[1])
+ts = float(sys.argv[2])
+if os.path.exists(p):
+    os.utime(p, (ts, ts))
+PY
       HAVE_RESUME=1
       echo "=== Resumed out/Release successfully ==="
+      echo "=== Resume dry-run check (remaining steps preview) ==="
+      ninja -n -C out/Release chrome > "${RUNNER_TEMP}/ninja_dry.txt" 2>&1 || true
+      echo "dry_run_lines=$(wc -l < "${RUNNER_TEMP}/ninja_dry.txt")"
+      head -n 3 "${RUNNER_TEMP}/ninja_dry.txt" || true
+      tail -n 3 "${RUNNER_TEMP}/ninja_dry.txt" || true
+      rm -f "${RUNNER_TEMP}/ninja_dry.txt"
     else
       echo "Cache metadata mismatch; starting fresh."
     fi
@@ -327,6 +355,10 @@ PY
   CXX=clang++ ./tools/gn/bootstrap/bootstrap.py -o out/Release/gn --skip-generate-buildfiles
   echo "=== Building bindgen ==="
   ./tools/rust/build_bindgen.py --skip-test
+  rm -rf "${SRC}/third_party/rust-toolchain-intermediate"
+  gtouch -d "@${FIXED_EPOCH}" "${SRC}/third_party/rust-toolchain/bin/bindgen" 2>/dev/null || true
+  cp -p "${SRC}/third_party/rust-toolchain/bin/bindgen" \
+        "${SRC}/out/Release/.cached_bindgen"
   echo "=== Building crubit cc_bindings_from_rs ==="
   "${WORK_ROOT}/ungoogled-chromium-macos/build_crubit.sh"
   gtouch -d "@${FIXED_EPOCH}" "${SRC}/third_party/rust-toolchain/crubit/bin/cc_bindings_from_rs" 2>/dev/null || true
