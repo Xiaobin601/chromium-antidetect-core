@@ -233,8 +233,10 @@ python3 ungoogled-chromium/utils/domain_substitution.py apply \
 echo "=== Fetching prebuilt LLVM/Rust toolchains ==="
 cd "${WORK_ROOT}/ungoogled-chromium-macos"
 mkdir -p build
+rm -rf build/src ungoogled-chromium
 ln -sfn "${SRC}" build/src
 ln -sfn "${WORK_ROOT}/ungoogled-chromium" ungoogled-chromium
+ls -la ungoogled-chromium/utils/downloads.py
 mkdir -p "${SRC}/third_party/llvm-build/Release+Asserts" \
          "${SRC}/third_party/rust-toolchain/bin"
 python3 retrieve_and_unpack_resource.py -p x86_64

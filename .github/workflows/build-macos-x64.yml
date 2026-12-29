@@ -300,6 +300,7 @@ jobs:
           if [ "${RESUMED_BUILD:-false}" != "true" ]; then
             cd "${WORK_ROOT}/ungoogled-chromium-macos"
             mkdir -p build
+            rm -rf build/src ungoogled-chromium
             ln -sfn "${CHROMIUM_SRC}" build/src
             ln -sfn "${WORK_ROOT}/ungoogled-chromium" ungoogled-chromium
             mkdir -p "${CHROMIUM_SRC}/third_party/llvm-build/Release+Asserts" \
