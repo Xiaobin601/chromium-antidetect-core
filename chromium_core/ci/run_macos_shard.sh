@@ -28,7 +28,7 @@ CLEARCOTE_SHA="${CLEARCOTE_SHA:?CLEARCOTE_SHA required}"
 CACHE_TAG="${CACHE_TAG:-ci-cache-cr158-clearcote-macos}"
 RELEASE_TAG="${RELEASE_TAG:-cr158-clearcote-macos-x64}"
 BUILD_JOBS="${BUILD_JOBS:-4}"
-SAFETY_MARGIN_MIN="${SAFETY_MARGIN_MIN:-50}"
+SAFETY_MARGIN_MIN="${SAFETY_MARGIN_MIN:-30}"
 GO_VERSION="1.27.5"
 FIXED_EPOCH=1767225600  # 2026-01-01T00:00:00Z
 
@@ -448,17 +448,20 @@ fi
 if [ "${BUILD_RC}" -eq 124 ]; then
   echo "=== Budget reached; packing out/Release into <=1.8 GiB gzip Release parts ==="
   sync
-  tar -C "${SRC}" -cf - out/Release | gzip -1 | python3 - "${CACHE_UP}/out_part_" <<'PY'
+  SPLIT_PY="${WORK_ROOT}/split_stdin.py"
+  cat > "${SPLIT_PY}" <<'PY'
 import sys
 prefix = sys.argv[1]
-chunk_max = 1800 * 1024 * 1024
+chunk_max = int(sys.argv[2]) if len(sys.argv) > 2 else 1800 * 1024 * 1024
 idx = 0
 written = 0
+total = 0
 out = None
 while True:
     buf = sys.stdin.buffer.read(4 * 1024 * 1024)
     if not buf:
         break
+    total += len(buf)
     if out is None or written + len(buf) > chunk_max:
         if out is not None:
             out.close()
@@ -469,9 +472,14 @@ while True:
     written += len(buf)
 if out is not None:
     out.close()
-print(f"Wrote {idx} cache part(s)")
+print(f"Wrote {idx} cache part(s), total={total} bytes")
+if idx == 0 or total == 0:
+    sys.exit(1)
 PY
-  (cd "${CACHE_UP}" && shasum -a 256 out_part_* > out_parts.sha256)
+  tar -C "${SRC}" -cf - out/Release | gzip -1 | python3 "${SPLIT_PY}" "${CACHE_UP}/out_part_"
+  rm -f "${SPLIT_PY}"
+  ls -lh "${CACHE_UP}"/out_part_*
+  (cd "${CACHE_UP}" && shasum -a 256 out_part_* > out_parts.sha256 && shasum -a 256 -c out_parts.sha256)
   python3 - "${CACHE_UP}/cache_meta.json" "${CHROMIUM_VERSION}" "${CLEARCOTE_SHA}" "${PATCH_TRACK}" "${SHARD_INDEX}" <<'PY'
 import json, sys
 with open(sys.argv[1], "w", encoding="utf-8") as f:
