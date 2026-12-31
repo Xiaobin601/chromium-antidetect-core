@@ -159,7 +159,7 @@ jobs:
           custom_dir = ws / "chromium_core" / "patches"
           custom_results = []
           for item in verify_data["patches"]:
-              name = item["name"]
+              name = item["patch"]
               pf = custom_dir / name
               r = subprocess.run(
                   ["patch", "-p1", "--dry-run", "--batch", "--fuzz=0", "-d", str(src), "-i", str(pf)],
