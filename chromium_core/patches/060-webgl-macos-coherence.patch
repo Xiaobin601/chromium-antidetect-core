@@ -15,7 +15,7 @@ diff --git a/third_party/blink/renderer/modules/webgl/webgl_rendering_context_ba
  
  #include <inttypes.h>
  
-@@ -4295,6 +4297,14 @@
+@@ -4295,15 +4297,31 @@
        return ScriptValue::CreateNull(script_state->GetIsolate());
      case WebGLDebugRendererInfo::kUnmaskedRendererWebgl:
        if (ExtensionEnabled(kWebGLDebugRendererInfoName)) {
@@ -27,10 +27,12 @@ diff --git a/third_party/blink/renderer/modules/webgl/webgl_rendering_context_ba
 +            return WebGLAny(script_state, String::FromUtf8(renderer));
 +          }
 +        }
-         if (base::FeatureList::IsEnabled(blink::features::kSpoofWebGLInfo))
-           return WebGLAny(script_state, String(blink::features::kSpoofWebGLRendererParam.Get()));
          return WebGLAny(script_state,
-@@ -4306,6 +4316,14 @@
+                         String(ContextGL()->GetString(GL_RENDERER)));
+       }
+       SynthesizeGLError(
+           GL_INVALID_ENUM, "getParameter",
+           "invalid parameter name, WEBGL_debug_renderer_info not enabled");
        return ScriptValue::CreateNull(script_state->GetIsolate());
      case WebGLDebugRendererInfo::kUnmaskedVendorWebgl:
        if (ExtensionEnabled(kWebGLDebugRendererInfoName)) {
@@ -42,9 +44,9 @@ diff --git a/third_party/blink/renderer/modules/webgl/webgl_rendering_context_ba
 +            return WebGLAny(script_state, String::FromUtf8(vendor));
 +          }
 +        }
-         if (base::FeatureList::IsEnabled(blink::features::kSpoofWebGLInfo))
-           return WebGLAny(script_state, String(blink::features::kSpoofWebGLVendorParam.Get()));
          return WebGLAny(script_state,
+                         String(ContextGL()->GetString(GL_VENDOR)));
+       }
 diff --git a/third_party/blink/renderer/modules/webgl/webgl2_rendering_context_base.cc b/third_party/blink/renderer/modules/webgl/webgl2_rendering_context_base.cc
 --- a/third_party/blink/renderer/modules/webgl/webgl2_rendering_context_base.cc
 +++ b/third_party/blink/renderer/modules/webgl/webgl2_rendering_context_base.cc

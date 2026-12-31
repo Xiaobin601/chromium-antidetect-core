@@ -1,13 +1,13 @@
 # Copyright 2026 The Antidetect Chromium Authors
 # SPDX-License-Identifier: BSD-3-Clause
 #
-# Patch 000: Define antidetect CLI switches and propagate across processes (rebased on Chromium 158.0.8127.107).
+# Patch 000: Define antidetect CLI switches and sandbox-safe hex config propagation across processes (vanilla Chromium 158.0.8127.107).
 
 diff --git a/components/antidetect/antidetect_switches.h b/components/antidetect/antidetect_switches.h
 new file mode 100644
 --- /dev/null
 +++ b/components/antidetect/antidetect_switches.h
-@@ -0,0 +1,24 @@
+@@ -0,0 +0,31 @@
 +// Copyright 2026 The Antidetect Chromium Authors
 +// Use of this source code is governed by a BSD-3-Clause license.
 +
@@ -15,10 +15,13 @@ new file mode 100644
 +#define COMPONENTS_ANTIDETECT_ANTIDETECT_SWITCHES_H_
 +
 +#include <cstddef>
++#include <string>
++#include <string_view>
 +
 +namespace antidetect::switches {
 +
 +extern const char kAntidetectConfig[];
++extern const char kAntidetectConfigJson[];
 +extern const char kFingerprint[];
 +extern const char kFingerprintPlatform[];
 +extern const char kFingerprintBrand[];
@@ -29,6 +32,10 @@ new file mode 100644
 +extern const char* const kPropagatedSwitches[];
 +extern const size_t kPropagatedSwitchesCount;
 +
++// Sandbox-safe ASCII hex codec for propagating config JSON to child processes.
++std::string EncodeHex(std::string_view input);
++bool DecodeHex(std::string_view hex, std::string* output);
++
 +}  // namespace antidetect::switches
 +
 +#endif  // COMPONENTS_ANTIDETECT_ANTIDETECT_SWITCHES_H_
@@ -36,17 +43,19 @@ diff --git a/components/antidetect/antidetect_switches.cc b/components/antidetec
 new file mode 100644
 --- /dev/null
 +++ b/components/antidetect/antidetect_switches.cc
-@@ -0,0 +1,31 @@
+@@ -0,0 +0,67 @@
 +// Copyright 2026 The Antidetect Chromium Authors
 +// Use of this source code is governed by a BSD-3-Clause license.
 +
 +#include "components/antidetect/antidetect_switches.h"
 +
 +#include <iterator>
++#include <utility>
 +
 +namespace antidetect::switches {
 +
 +const char kAntidetectConfig[] = "antidetect-config";
++const char kAntidetectConfigJson[] = "antidetect-config-json";
 +const char kFingerprint[] = "fingerprint";
 +const char kFingerprintPlatform[] = "fingerprint-platform";
 +const char kFingerprintBrand[] = "fingerprint-brand";
@@ -57,6 +66,7 @@ new file mode 100644
 +
 +const char* const kPropagatedSwitches[] = {
 +    kAntidetectConfig,
++    kAntidetectConfigJson,
 +    kFingerprint,
 +    kFingerprintPlatform,
 +    kFingerprintBrand,
@@ -66,6 +76,39 @@ new file mode 100644
 +};
 +
 +const size_t kPropagatedSwitchesCount = std::size(kPropagatedSwitches);
++
++std::string EncodeHex(std::string_view input) {
++  static constexpr char kHex[] = "0123456789abcdef";
++  std::string out;
++  out.reserve(input.size() * 2);
++  for (unsigned char c : input) {
++    out.push_back(kHex[(c >> 4) & 0x0f]);
++    out.push_back(kHex[c & 0x0f]);
++  }
++  return out;
++}
++
++bool DecodeHex(std::string_view hex, std::string* output) {
++  if (!output || (hex.size() % 2) != 0) {
++    return false;
++  }
++  auto nibble = [](char ch) -> int {
++    if (ch >= '0' && ch <= '9') return ch - '0';
++    if (ch >= 'a' && ch <= 'f') return ch - 'a' + 10;
++    if (ch >= 'A' && ch <= 'F') return ch - 'A' + 10;
++    return -1;
++  };
++  std::string out;
++  out.reserve(hex.size() / 2);
++  for (size_t i = 0; i < hex.size(); i += 2) {
++    const int hi = nibble(hex[i]);
++    const int lo = nibble(hex[i + 1]);
++    if (hi < 0 || lo < 0) return false;
++    out.push_back(static_cast<char>((hi << 4) | lo));
++  }
++  *output = std::move(out);
++  return true;
++}
 +
 +}  // namespace antidetect::switches
 diff --git a/content/browser/renderer_host/render_process_host_impl.cc b/content/browser/renderer_host/render_process_host_impl.cc
@@ -127,24 +170,52 @@ diff --git a/content/browser/child_process_launcher_helper.cc b/content/browser/
 diff --git a/content/app/content_main_runner_impl.cc b/content/app/content_main_runner_impl.cc
 --- a/content/app/content_main_runner_impl.cc
 +++ b/content/app/content_main_runner_impl.cc
-@@ -48,6 +48,8 @@
+@@ -48,6 +48,10 @@
  #include "base/rand_util.h"
  #include "base/strings/string_number_conversions.h"
  #include "base/strings/string_util.h"
++#include "base/files/file_path.h"
++#include "base/files/file_util.h"
 +#include "components/antidetect/antidetect_config.h"
 +#include "components/antidetect/antidetect_switches.h"
  #include "base/task/execution_fence.h"
  #include "base/task/single_thread_task_runner.h"
  #include "base/task/thread_pool/environment_config.h"
-@@ -863,6 +865,21 @@
+@@ -858,10 +862,45 @@
+   delegate_ = std::exchange(params.delegate, nullptr);
+   content_main_params_.emplace(std::move(params));
+ 
+-  const base::CommandLine& command_line =
++  base::CommandLine& command_line =
+       *base::CommandLine::ForCurrentProcess();
    std::string process_type =
        command_line.GetSwitchValueASCII(switches::kProcessType);
- 
-+  if (command_line.HasSwitch(antidetect::switches::kAntidetectConfig)) {
++
++  if (command_line.HasSwitch(antidetect::switches::kAntidetectConfigJson)) {
++    std::string decoded_json;
++    if (antidetect::switches::DecodeHex(
++            command_line.GetSwitchValueASCII(
++                antidetect::switches::kAntidetectConfigJson),
++            &decoded_json)) {
++      std::string init_error;
++      antidetect::AntidetectConfig::InitializeFromJson(decoded_json,
++                                                       &init_error);
++    }
++  } else if (process_type.empty() &&
++             command_line.HasSwitch(antidetect::switches::kAntidetectConfig)) {
 +    const std::string cfg_path = command_line.GetSwitchValueASCII(
 +        antidetect::switches::kAntidetectConfig);
-+    std::string init_error;
-+    antidetect::AntidetectConfig::InitializeFromFile(cfg_path, &init_error);
++    std::string json_bytes;
++    if (base::ReadFileToString(base::FilePath::FromUTF8Unsafe(cfg_path),
++                               &json_bytes)) {
++      std::string init_error;
++      if (antidetect::AntidetectConfig::InitializeFromJson(json_bytes,
++                                                           &init_error)) {
++        command_line.AppendSwitchASCII(
++            antidetect::switches::kAntidetectConfigJson,
++            antidetect::switches::EncodeHex(json_bytes));
++      }
++    }
 +  } else if (command_line.HasSwitch(antidetect::switches::kFingerprint)) {
 +    uint32_t seed = 0;
 +    if (base::StringToUint(
@@ -154,7 +225,6 @@ diff --git a/content/app/content_main_runner_impl.cc b/content/app/content_main_
 +      antidetect::AntidetectConfig::InitializeFromSeed(seed);
 +    }
 +  }
-+
+ 
  #if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS)
    // Must run while the process is still single-threaded, i.e. before the
-   // thread pool (and, in Chrome, the stack sampling profiler) is created below.

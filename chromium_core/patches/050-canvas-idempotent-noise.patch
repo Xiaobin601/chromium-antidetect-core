@@ -1,7 +1,7 @@
 # Copyright 2026 The Antidetect Chromium Authors
 # SPDX-License-Identifier: BSD-3-Clause
 #
-# Patch 050: Deterministic, idempotent opaque-only +/-1 LSB Canvas 2D noise on readback/encode copies (Chromium 158.0.8127.107).
+# Patch 050: Deterministic, idempotent opaque-only +/-1 LSB Canvas 2D noise on readback/encode copies (vanilla Chromium 158.0.8127.107).
 
 diff --git a/third_party/blink/renderer/modules/canvas/canvas2d/base_rendering_context_2d.cc b/third_party/blink/renderer/modules/canvas/canvas2d/base_rendering_context_2d.cc
 --- a/third_party/blink/renderer/modules/canvas/canvas2d/base_rendering_context_2d.cc
@@ -16,11 +16,12 @@ diff --git a/third_party/blink/renderer/modules/canvas/canvas2d/base_rendering_c
  
  #include <inttypes.h>
  
-@@ -938,7 +941,23 @@
+@@ -933,8 +936,25 @@
+     if (!read_pixels_successful) {
+       SkIRect bounds =
            snapshot->PaintImageForCurrentFrame().GetSkImageInfo().bounds();
        DCHECK(!bounds.intersect(SkIRect::MakeXYWH(sx, sy, sw, sh)));
      }
--    if (read_pixels_successful && RuntimeEnabledFeatures::FingerprintingCanvasImageDataNoiseEnabled()) {
 +    if (read_pixels_successful &&
 +        antidetect::AntidetectConfig::IsInitialized() &&
 +        antidetect::AntidetectConfig::IsModuleEnabled("canvas") &&
@@ -37,38 +38,10 @@ diff --git a/third_party/blink/renderer/modules/canvas/canvas2d/base_rendering_c
 +      antidetect::ApplyCanvasNoiseRGBA(
 +          pixels, pixels, image_data_pixmap.width(),
 +          image_data_pixmap.height(), cfg.seed, origin);
-+    } else if (read_pixels_successful && RuntimeEnabledFeatures::FingerprintingCanvasImageDataNoiseEnabled()) {
-       StaticBitmapImage::ShuffleSubchannelColorData(image_data_pixmap.addr(), image_data_pixmap.info());
-     }
++    }
    }
-diff --git a/third_party/blink/renderer/platform/graphics/static_bitmap_image.cc b/third_party/blink/renderer/platform/graphics/static_bitmap_image.cc
---- a/third_party/blink/renderer/platform/graphics/static_bitmap_image.cc
-+++ b/third_party/blink/renderer/platform/graphics/static_bitmap_image.cc
-@@ -3,6 +3,9 @@
- // found in the LICENSE file.
  
- #include "third_party/blink/renderer/platform/graphics/static_bitmap_image.h"
-+
-+#include "components/antidetect/antidetect_config.h"
-+#include "components/antidetect/antidetect_noise.h"
- 
- #include "base/rand_util.h"
- #include "base/logging.h"
-@@ -132,6 +135,14 @@
-   if ((w < 8) || (h < 8)) {
-     return;
-   }
-+  if (antidetect::AntidetectConfig::IsInitialized() &&
-+      antidetect::AntidetectConfig::IsModuleEnabled("canvas") &&
-+      info.colorType() == kRGBA_8888_SkColorType) {
-+    const auto& cfg = antidetect::AntidetectConfig::Get();
-+    uint8_t* pixels = static_cast<uint8_t*>(const_cast<void*>(addr));
-+    antidetect::ApplyCanvasNoiseRGBA(pixels, pixels, w, h, cfg.seed, "");
-+    return;
-+  }
- 
-   // generate the first random number here
-   double shuffleX = base::RandDouble();
+   return image_data;
 diff --git a/third_party/blink/renderer/platform/graphics/image_data_buffer.cc b/third_party/blink/renderer/platform/graphics/image_data_buffer.cc
 --- a/third_party/blink/renderer/platform/graphics/image_data_buffer.cc
 +++ b/third_party/blink/renderer/platform/graphics/image_data_buffer.cc
@@ -83,7 +56,7 @@ diff --git a/third_party/blink/renderer/platform/graphics/image_data_buffer.cc b
  
  #include "base/compiler_specific.h"
  #include "base/logging.h"
-@@ -145,6 +149,18 @@
+@@ -144,6 +148,18 @@
  bool ImageDataBuffer::EncodeImage(const ImageEncodingMimeType mime_type,
                                    const double& quality,
                                    Vector<unsigned char>* encoded_image) const {
@@ -102,7 +75,7 @@ diff --git a/third_party/blink/renderer/platform/graphics/image_data_buffer.cc b
    return ImageEncoder::Encode(encoded_image, pixmap_, mime_type, quality);
  }
  
-@@ -152,7 +168,7 @@
+@@ -151,7 +167,7 @@
                                    const double& quality) const {
    DCHECK(is_valid_);
    Vector<unsigned char> result;

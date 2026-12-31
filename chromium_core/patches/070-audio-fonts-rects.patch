@@ -97,11 +97,10 @@ diff --git a/third_party/blink/renderer/core/dom/element.cc b/third_party/blink/
  
  #include <algorithm>
  #include <bitset>
-@@ -3569,7 +3573,24 @@
+@@ -3565,4 +3569,22 @@
    DCHECK(element_layout_object);
    GetDocument().AdjustRectForScrollAndAbsoluteZoom(result,
                                                     *element_layout_object);
--  if (RuntimeEnabledFeatures::FingerprintingClientRectsNoiseEnabled()) {
 +  if (antidetect::AntidetectConfig::IsInitialized() &&
 +      antidetect::AntidetectConfig::IsModuleEnabled("rects")) {
 +    const auto& cfg = antidetect::AntidetectConfig::Get();
@@ -119,7 +118,5 @@ diff --git a/third_party/blink/renderer/core/dom/element.cc b/third_party/blink/
 +                                     origin, elem_hash);
 +    result = gfx::RectF(static_cast<float>(x), static_cast<float>(y),
 +                        static_cast<float>(w), static_cast<float>(h));
-+  } else if (RuntimeEnabledFeatures::FingerprintingClientRectsNoiseEnabled()) {
-     result.Scale(GetDocument().GetNoiseFactorX(), GetDocument().GetNoiseFactorY());
-   }
++  }
    return result;

@@ -120,7 +120,7 @@ jobs:
           wv_files = [str(p.relative_to(src)) for p in (src / "third_party/widevine").rglob("*") if p.is_file()] if (src / "third_party/widevine").is_dir() else []
           (out_dir / "widevine_files.txt").write_text("\n".join(sorted(wv_files)[:120]) + "\n")
 
-          # 2. Check build-only ug-macos patches (skip ungoogled privacy/safebrowsing/bundle-id)
+          # 2. Check build-only ug-macos patches sequentially (apply cumulatively!)
           skip_ug_mac = {
               "ungoogled-chromium/macos/fix-disabling-safebrowsing.patch",
               "ungoogled-chromium/macos/disable-crashpad-handler.patch",
@@ -136,16 +136,21 @@ jobs:
                   ug_mac_results.append({"patch": name, "status": "skipped"})
                   continue
               pf = ug_mac / name
-              r = subprocess.run(
+              r_dry = subprocess.run(
                   ["patch", "-p1", "--dry-run", "--batch", "--fuzz=0", "-d", str(src), "-i", str(pf)],
                   capture_output=True,
                   text=True,
               )
-              ok = r.returncode == 0
+              ok = r_dry.returncode == 0
+              if ok:
+                  subprocess.run(
+                      ["patch", "-p1", "--batch", "--fuzz=0", "-s", "-d", str(src), "-i", str(pf)],
+                      check=True,
+                  )
               ug_mac_results.append({
                   "patch": name,
                   "status": "ok" if ok else "fail",
-                  "stderr": (r.stdout + "\n" + r.stderr).strip()[:400] if not ok else "",
+                  "stderr": (r_dry.stdout + "\n" + r_dry.stderr).strip()[:400] if not ok else "",
               })
               if not ok:
                   for ln in pf.read_text(encoding="utf-8", errors="replace").splitlines():
@@ -154,9 +159,25 @@ jobs:
                           snap_files.add(m.group(1))
           (out_dir / "ug_macos_build_probe.json").write_text(json.dumps(ug_mac_results, indent=2) + "\n")
 
-          # 3. Probe custom-native 000..080 on vanilla Chromium 158 (zero fuzz!)
+          # 3. Verify custom-native 000..080 dry-run + apply + rollback on vanilla Chromium 158 (AFTER ug-macos build patches!)
           verify_data = json.loads((out_dir / "patch-series-verify.json").read_text(encoding="utf-8"))
+          apply_script = ws / "chromium_core" / "scripts" / "apply_patches.py"
           custom_dir = ws / "chromium_core" / "patches"
+          def _run_ap(flag):
+              return subprocess.run(
+                  ["python3", str(apply_script), "--patches-dir", str(custom_dir), "--chromium-src", str(src), flag, "--json"],
+                  capture_output=True,
+                  text=True,
+              )
+          r_dry = _run_ap("--dry-run")
+          (out_dir / "custom_dry_run.json").write_text(r_dry.stdout + "\n" + r_dry.stderr)
+          r_apply = _run_ap("--apply") if r_dry.returncode == 0 else None
+          if r_apply is not None:
+              (out_dir / "custom_apply.json").write_text(r_apply.stdout + "\n" + r_apply.stderr)
+          r_rb = _run_ap("--rollback") if (r_apply is not None and r_apply.returncode == 0) else None
+          if r_rb is not None:
+              (out_dir / "custom_rollback.json").write_text(r_rb.stdout + "\n" + r_rb.stderr)
+
           custom_results = []
           for item in verify_data["patches"]:
               name = item["patch"]
@@ -176,6 +197,7 @@ jobs:
                   for t in item["targets"]:
                       snap_files.add(t)
           (out_dir / "custom_native_vanilla_probe.json").write_text(json.dumps(custom_results, indent=2) + "\n")
+          print("apply_patches dry-run rc=", r_dry.returncode, "apply rc=", r_apply.returncode if r_apply else None, "rollback rc=", r_rb.returncode if r_rb else None)
 
           # 4. Also snapshot key custom-native files we want to audit for vanilla Chromium
           for extra in [
