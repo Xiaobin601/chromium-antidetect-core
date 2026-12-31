@@ -1,0 +1,216 @@
+# Copyright 2026 The Antidetect Chromium Authors
+# SPDX-License-Identifier: BSD-3-Clause
+#
+# Lightweight vanilla Chromium 158 compatibility probe (ubuntu-latest, ~3m).
+# Fetches raw Chromium 158.0.8127.107 tarball (NO ungoogled-chromium base patches,
+# NO prune_binaries, NO domain_substitution) to verify:
+#   1. Which macOS build-only patches from ungoogled-chromium-macos apply cleanly.
+#   2. Which chromium_core/patches/000..080 apply cleanly vs need rebasing.
+#   3. Real Widevine GN args in Chromium 158 source tree.
+#   4. Snapshots conflicting target source files for instant local rebasing.
+
+name: Probe Vanilla Chromium 158
+
+on:
+  workflow_dispatch:
+    inputs:
+      chromium_version:
+        description: "Chromium 158 release tag"
+        required: true
+        default: "158.0.8127.107"
+        type: string
+      ug_tag:
+        description: "ungoogled-chromium tag (downloads.ini helper ONLY)"
+        required: true
+        default: "158.0.8127.107-1"
+        type: string
+      ug_macos_tag:
+        description: "ungoogled-chromium-macos tag (build-fix patches probe)"
+        required: true
+        default: "158.0.8127.88-1.1"
+        type: string
+
+permissions:
+  contents: read
+
+env:
+  CHROMIUM_VERSION: ${{ inputs.chromium_version || '158.0.8127.107' }}
+  UG_TAG: ${{ inputs.ug_tag || '158.0.8127.107-1' }}
+  UG_MACOS_TAG: ${{ inputs.ug_macos_tag || '158.0.8127.88-1.1' }}
+
+jobs:
+  probe-vanilla:
+    name: Vanilla Chromium 158 Patch Probe (ubuntu-latest)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Reclaim disk and run native C++17 tests
+        run: |
+          set -euo pipefail
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /opt/hostedtoolcache/CodeQL 2>/dev/null || true
+          mkdir -p probe_out
+          CXX=g++ make -C chromium_core/native clean
+          CXX=g++ make -C chromium_core/native test
+          python3 chromium_core/scripts/apply_patches.py \
+            --patches-dir chromium_core/patches \
+            --verify-series \
+            --json > probe_out/patch-series-verify.json
+          df -h
+
+      - name: Fetch raw Chromium 158 tarball (NO ungoogled patches / NO prune / NO domain_sub)
+        run: |
+          set -euo pipefail
+          WORK_ROOT="${RUNNER_TEMP}/vanilla_probe"
+          mkdir -p "${WORK_ROOT}/download_cache" "${WORK_ROOT}/build/src"
+          cd "${WORK_ROOT}"
+          git clone --depth=1 --branch "${UG_TAG}" \
+            https://github.com/ungoogled-software/ungoogled-chromium.git ug-dl
+          git clone --depth=1 --branch "${UG_MACOS_TAG}" \
+            https://github.com/ungoogled-software/ungoogled-chromium-macos.git ug-macos
+
+          python3 ug-dl/utils/downloads.py retrieve -c download_cache -i ug-dl/downloads.ini
+          python3 ug-dl/utils/downloads.py unpack -c download_cache -i ug-dl/downloads.ini -- build/src
+          rm -rf download_cache
+          echo "WORK_ROOT=${WORK_ROOT}" >> "${GITHUB_ENV}"
+          echo "CHROMIUM_SRC=${WORK_ROOT}/build/src" >> "${GITHUB_ENV}"
+          du -sh build/src
+          df -h
+
+      - name: Probe build-only macOS patches, custom-native 000..080, and Widevine GN args
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json
+          import os
+          import re
+          import shutil
+          import subprocess
+          import tarfile
+          from pathlib import Path
+
+          ws = Path(os.environ["GITHUB_WORKSPACE"])
+          out_dir = ws / "probe_out"
+          out_dir.mkdir(exist_ok=True)
+          work = Path(os.environ["WORK_ROOT"])
+          src = Path(os.environ["CHROMIUM_SRC"])
+          ug_mac = work / "ug-macos" / "patches"
+
+          # 1. Inspect Widevine & Chrome for Testing GN flags in vanilla Chromium 158
+          widevine_hits = []
+          for rel in [
+              "third_party/widevine/cdm/widevine.gni",
+              "third_party/widevine/cdm/BUILD.gn",
+              "build/config/chrome_build.gni",
+              "chrome/common/features.gni",
+          ]:
+              p = src / rel
+              if p.is_file():
+                  lines = p.read_text(encoding="utf-8", errors="replace").splitlines()
+                  matched = [f"{i+1}: {ln}" for i, ln in enumerate(lines) if "widevine" in ln.lower() or "cdm" in ln.lower()]
+                  widevine_hits.append({"file": rel, "exists": True, "matches": matched[:40]})
+              else:
+                  widevine_hits.append({"file": rel, "exists": False})
+          (out_dir / "widevine_gn.json").write_text(json.dumps(widevine_hits, indent=2) + "\n")
+
+          # Check if Widevine CDM binary exists in tarball
+          wv_files = [str(p.relative_to(src)) for p in (src / "third_party/widevine").rglob("*") if p.is_file()] if (src / "third_party/widevine").is_dir() else []
+          (out_dir / "widevine_files.txt").write_text("\n".join(sorted(wv_files)[:120]) + "\n")
+
+          # 2. Check build-only ug-macos patches (skip ungoogled privacy/safebrowsing/bundle-id)
+          skip_ug_mac = {
+              "ungoogled-chromium/macos/fix-disabling-safebrowsing.patch",
+              "ungoogled-chromium/macos/disable-crashpad-handler.patch",
+              "ungoogled-chromium/macos/set-bundle-identifier.patch",
+          }
+          ug_mac_results = []
+          snap_files = set()
+          for raw in (ug_mac / "series").read_text(encoding="utf-8").splitlines():
+              name = raw.split("#", 1)[0].strip()
+              if not name:
+                  continue
+              if name in skip_ug_mac:
+                  ug_mac_results.append({"patch": name, "status": "skipped"})
+                  continue
+              pf = ug_mac / name
+              r = subprocess.run(
+                  ["patch", "-p1", "--dry-run", "--batch", "--fuzz=0", "-d", str(src), "-i", str(pf)],
+                  capture_output=True,
+                  text=True,
+              )
+              ok = r.returncode == 0
+              ug_mac_results.append({
+                  "patch": name,
+                  "status": "ok" if ok else "fail",
+                  "stderr": (r.stdout + "\n" + r.stderr).strip()[:400] if not ok else "",
+              })
+              if not ok:
+                  for ln in pf.read_text(encoding="utf-8", errors="replace").splitlines():
+                      m = re.match(r"^(?:\+\+\+|---)\s+(?:[ab]/)?(\S+)", ln)
+                      if m and m.group(1) != "/dev/null":
+                          snap_files.add(m.group(1))
+          (out_dir / "ug_macos_build_probe.json").write_text(json.dumps(ug_mac_results, indent=2) + "\n")
+
+          # 3. Probe custom-native 000..080 on vanilla Chromium 158 (zero fuzz!)
+          verify_data = json.loads((out_dir / "patch-series-verify.json").read_text(encoding="utf-8"))
+          custom_dir = ws / "chromium_core" / "patches"
+          custom_results = []
+          for item in verify_data["patches"]:
+              name = item["name"]
+              pf = custom_dir / name
+              r = subprocess.run(
+                  ["patch", "-p1", "--dry-run", "--batch", "--fuzz=0", "-d", str(src), "-i", str(pf)],
+                  capture_output=True,
+                  text=True,
+              )
+              ok = r.returncode == 0
+              custom_results.append({
+                  "patch": name,
+                  "status": "ok" if ok else "fail",
+                  "output": (r.stdout + "\n" + r.stderr).strip()[:600] if not ok else "",
+              })
+              if not ok:
+                  for t in item["targets"]:
+                      snap_files.add(t)
+          (out_dir / "custom_native_vanilla_probe.json").write_text(json.dumps(custom_results, indent=2) + "\n")
+
+          # 4. Also snapshot key custom-native files we want to audit for vanilla Chromium
+          for extra in [
+              "third_party/blink/renderer/modules/canvas/canvas2d/base_rendering_context_2d.cc",
+              "third_party/blink/renderer/platform/graphics/image_data_buffer.cc",
+              "third_party/blink/renderer/platform/graphics/static_bitmap_image.cc",
+              "third_party/blink/renderer/modules/webgl/webgl_rendering_context_base.cc",
+              "third_party/blink/renderer/modules/webgl/webgl2_rendering_context_base.cc",
+              "third_party/blink/renderer/core/dom/element.cc",
+              "third_party/blink/renderer/modules/webaudio/offline_audio_context.cc",
+              "content/browser/renderer_host/render_process_host_impl.cc",
+              "content/browser/child_process_launcher_helper.cc",
+              "content/app/content_main_runner_impl.cc",
+              "components/embedder_support/user_agent_utils.cc",
+          ]:
+              snap_files.add(extra)
+
+          snap_tar = out_dir / "vanilla_targets_snapshot.tar.gz"
+          saved = 0
+          with tarfile.open(snap_tar, "w:gz") as tf:
+              for rel in sorted(snap_files):
+                  fp = src / rel
+                  if fp.is_file():
+                      tf.add(fp, arcname=rel)
+                      saved += 1
+          print(f"Snapshotted {saved} files into {snap_tar.name}")
+          print("=== UG-MACOS SUMMARY ===")
+          print(json.dumps([{"p": x["patch"].split("/")[-1], "s": x["status"]} for x in ug_mac_results], indent=2))
+          print("=== CUSTOM-NATIVE SUMMARY ===")
+          print(json.dumps([{"p": x["patch"], "s": x["status"]} for x in custom_results], indent=2))
+          PY
+
+      - name: Upload vanilla probe reports and target snapshots
+        uses: actions/upload-artifact@v4
+        with:
+          name: vanilla-probe-158
+          path: probe_out/
+          retention-days: 7
