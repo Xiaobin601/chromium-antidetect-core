@@ -124,9 +124,11 @@ git clone --depth=1 --branch "${UG_TAG}" \
   https://github.com/ungoogled-software/ungoogled-chromium.git ungoogled-chromium
 git clone --depth=1 --branch "${UG_MACOS_TAG}" \
   https://github.com/ungoogled-software/ungoogled-chromium-macos.git ungoogled-chromium-macos
-git clone --filter=blob:none --no-checkout \
-  https://github.com/clearcotelabs/clearcote-browser.git clearcote-browser
-git -C clearcote-browser checkout --detach "${CLEARCOTE_SHA}"
+if [ "${PATCH_TRACK}" = "clearcote-macos" ]; then
+  git clone --filter=blob:none --no-checkout \
+    https://github.com/clearcotelabs/clearcote-browser.git clearcote-browser
+  git -C clearcote-browser checkout --detach "${CLEARCOTE_SHA}"
+fi
 
 python3 ungoogled-chromium/utils/downloads.py retrieve \
   -c download_cache -i ungoogled-chromium/downloads.ini
@@ -134,10 +136,37 @@ python3 ungoogled-chromium/utils/downloads.py unpack \
   -c download_cache -i ungoogled-chromium/downloads.ini -- build/src
 rm -rf download_cache
 
-python3 ungoogled-chromium/utils/prune_binaries.py \
-  build/src ungoogled-chromium/pruning.list
-python3 ungoogled-chromium/utils/patches.py apply \
-  build/src ungoogled-chromium/patches ungoogled-chromium-macos/patches
+if [ "${PATCH_TRACK}" = "vanilla-custom-native" ]; then
+  echo "=== Applying ONLY macOS build-fix patches on vanilla Chromium ${CHROMIUM_VERSION} (NO ug-base / NO prune / NO domain_sub) ==="
+  python3 - <<'PY'
+import os, subprocess
+from pathlib import Path
+work = Path(os.environ["RUNNER_TEMP"]) / "chromium_build"
+src = work / "build" / "src"
+ug_mac = work / "ungoogled-chromium-macos" / "patches"
+skip = {
+    "ungoogled-chromium/macos/fix-disabling-safebrowsing.patch",
+    "ungoogled-chromium/macos/disable-crashpad-handler.patch",
+    "ungoogled-chromium/macos/set-bundle-identifier.patch",
+}
+applied = 0
+for raw in (ug_mac / "series").read_text(encoding="utf-8").splitlines():
+    name = raw.split("#", 1)[0].strip()
+    if not name or name in skip:
+        continue
+    subprocess.run(
+        ["patch", "-p1", "--batch", "--fuzz=0", "-s", "-d", str(src), "-i", str(ug_mac / name)],
+        check=True,
+    )
+    applied += 1
+print(f"Applied {applied} build-only ug-macos patches cleanly (skipped {len(skip)})")
+PY
+else
+  python3 ungoogled-chromium/utils/prune_binaries.py \
+    build/src ungoogled-chromium/pruning.list
+  python3 ungoogled-chromium/utils/patches.py apply \
+    build/src ungoogled-chromium/patches ungoogled-chromium-macos/patches
+fi
 
 # 3b. Rewrite Apple-Silicon /opt/homebrew/bin/{tsc,esbuild} hardcoded paths for Intel macOS
 echo "=== Patching /opt/homebrew/bin paths to resolved Intel binaries ==="
@@ -208,7 +237,7 @@ for raw in (cc_patches / "series").read_text(encoding="utf-8").splitlines():
     applied += 1
 print(f"Applied {applied} clearcote-macos patches cleanly (skipped {len(skip_win)} win-only)")
 PY
-elif [ "${PATCH_TRACK}" = "custom-native" ]; then
+elif [ "${PATCH_TRACK}" = "custom-native" ] || [ "${PATCH_TRACK}" = "vanilla-custom-native" ]; then
   mkdir -p "${SRC}/components/antidetect"
   for f in antidetect_prng.h antidetect_config.h antidetect_config.cc antidetect_noise.h antidetect_noise.cc; do
     cp "${GITHUB_WORKSPACE}/chromium_core/native/${f}" "${SRC}/components/antidetect/${f}"
@@ -218,16 +247,21 @@ elif [ "${PATCH_TRACK}" = "custom-native" ]; then
     --chromium-src "${SRC}" \
     --apply \
     --json > "${ERR_DIR}/custom-apply.json"
+  cat "${ERR_DIR}/custom-apply.json"
 else
   echo "Unsupported PATCH_TRACK=${PATCH_TRACK}" >&2
   exit 2
 fi
 
-# 5. Apply ungoogled domain substitution (matches official macOS & Clearcote builds)
-python3 ungoogled-chromium/utils/domain_substitution.py apply \
-  -r ungoogled-chromium/domain_regex.list \
-  -f ungoogled-chromium/domain_substitution.list \
-  "${SRC}"
+# 5. Apply ungoogled domain substitution ONLY for ungoogled-based tracks
+if [ "${PATCH_TRACK}" != "vanilla-custom-native" ]; then
+  python3 ungoogled-chromium/utils/domain_substitution.py apply \
+    -r ungoogled-chromium/domain_regex.list \
+    -f ungoogled-chromium/domain_substitution.list \
+    "${SRC}"
+else
+  echo "=== Skipping ungoogled domain_substitution for vanilla-custom-native ==="
+fi
 
 # 6. Fetch pre-built LLVM/Rust toolchain and prepare esbuild node_modules
 echo "=== Fetching prebuilt LLVM/Rust toolchains ==="
@@ -347,9 +381,14 @@ for root, dirs, files in os.walk(src, followlinks=False):
 PY
 
   mkdir -p "${SRC}/out/Release"
-  cat "${WORK_ROOT}/ungoogled-chromium/flags.gn" \
-      "${GITHUB_WORKSPACE}/chromium_core/config/args.macos_x64.gn" \
-      > "${SRC}/out/Release/args.gn"
+  if [ "${PATCH_TRACK}" = "vanilla-custom-native" ]; then
+    cp "${GITHUB_WORKSPACE}/chromium_core/config/args.macos_x64.gn" \
+       "${SRC}/out/Release/args.gn"
+  else
+    cat "${WORK_ROOT}/ungoogled-chromium/flags.gn" \
+        "${GITHUB_WORKSPACE}/chromium_core/config/args.macos_x64.gn" \
+        > "${SRC}/out/Release/args.gn"
+  fi
 
   echo "=== Bootstrapping GN ==="
   CXX=clang++ ./tools/gn/bootstrap/bootstrap.py -o out/Release/gn --skip-generate-buildfiles
@@ -369,7 +408,7 @@ PY
   echo "=== Running gn gen out/Release ==="
   ./out/Release/gn gen out/Release 2>&1 | tee "${ERR_DIR}/gn_gen.log"
   echo "=== EFFECTIVE KEY GN ARGS ==="
-  for k in target_cpu is_official_build symbol_level use_thin_lto chrome_pgo_phase proprietary_codecs ffmpeg_branding; do
+  for k in target_cpu is_official_build symbol_level use_thin_lto chrome_pgo_phase proprietary_codecs ffmpeg_branding enable_widevine enable_widevine_cdm_component bundle_widevine_cdm; do
     ./out/Release/gn args out/Release --short --list="${k}" || true
   done
 fi
@@ -466,7 +505,7 @@ if [ "${BUILD_RC}" -eq 0 ]; then
   else
     gh release create "${RELEASE_TAG}" --repo "${GITHUB_REPOSITORY}" \
       --title "Chromium 158 Antidetect macOS x64 (${PATCH_TRACK})" \
-      --notes "Built from Chromium ${CHROMIUM_VERSION} (${UG_TAG} + ${UG_MACOS_TAG} + ${PATCH_TRACK}, Clearcote ${CLEARCOTE_SHA}) on macos-15-intel." \
+      --notes "Built from Chromium ${CHROMIUM_VERSION} (${PATCH_TRACK}, base_ref=${UG_TAG}, macos_build_fixes=${UG_MACOS_TAG}, clearcote_sha=${CLEARCOTE_SHA}) on macos-15-intel." \
       "${DIST_DIR}/ChromiumAntidetect-macos-x64.tar.gz" \
       "${DIST_DIR}/ChromiumAntidetect-macos-x64.tar.gz.sha256" \
       "${DIST_DIR}/VERSION.txt"

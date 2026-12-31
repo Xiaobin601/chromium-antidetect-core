@@ -20,6 +20,7 @@ on:
         options:
           - clearcote-macos
           - custom-native
+          - vanilla-custom-native
       chromium_version:
         description: "Chromium 158 version"
         required: true
@@ -84,9 +85,13 @@ jobs:
         id: pin
         run: |
           set -euo pipefail
-          SHA="${{ inputs.clearcote_sha || '' }}"
-          if [ -z "${SHA}" ]; then
-            SHA="$(git ls-remote https://github.com/clearcotelabs/clearcote-browser.git HEAD | awk '{print $1}')"
+          if [ "${{ inputs.patch_track || 'clearcote-macos' }}" = "clearcote-macos" ]; then
+            SHA="${{ inputs.clearcote_sha || '' }}"
+            if [ -z "${SHA}" ]; then
+              SHA="$(git ls-remote https://github.com/clearcotelabs/clearcote-browser.git HEAD | awk '{print $1}')"
+            fi
+          else
+            SHA="none"
           fi
           echo "Pinned clearcote_sha=${SHA}"
           echo "clearcote_sha=${SHA}" >> "${GITHUB_OUTPUT}"
