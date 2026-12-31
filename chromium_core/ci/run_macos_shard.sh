@@ -161,6 +161,19 @@ for raw in (ug_mac / "series").read_text(encoding="utf-8").splitlines():
     applied += 1
 print(f"Applied {applied} build-only ug-macos patches cleanly (skipped {len(skip)})")
 PY
+  echo "=== Removing lite-tarball-absent gpu_shader_cache.bin entry from chrome/BUILD.gn ==="
+  python3 - "${SRC}/chrome/BUILD.gn" <<'PY'
+import sys
+from pathlib import Path
+p = Path(sys.argv[1])
+txt = p.read_text(encoding="utf-8")
+needle = '      "//ui/gl/resources/angle-metal/gpu_shader_cache.bin",\n'
+if needle in txt and not (p.parents[1] / "ui/gl/resources/angle-metal/gpu_shader_cache.bin").is_file():
+    p.write_text(txt.replace(needle, "", 1), encoding="utf-8")
+    print("Removed absent gpu_shader_cache.bin from chrome/BUILD.gn")
+else:
+    print("gpu_shader_cache.bin entry unchanged")
+PY
 else
   python3 ungoogled-chromium/utils/prune_binaries.py \
     build/src ungoogled-chromium/pruning.list
@@ -408,7 +421,7 @@ PY
   echo "=== Running gn gen out/Release ==="
   ./out/Release/gn gen out/Release 2>&1 | tee "${ERR_DIR}/gn_gen.log"
   echo "=== EFFECTIVE KEY GN ARGS ==="
-  for k in target_cpu is_official_build symbol_level use_thin_lto chrome_pgo_phase proprietary_codecs ffmpeg_branding enable_widevine enable_widevine_cdm_component bundle_widevine_cdm; do
+  for k in target_cpu is_official_build symbol_level use_thin_lto chrome_pgo_phase proprietary_codecs ffmpeg_branding enable_widevine bundle_widevine_cdm; do
     ./out/Release/gn args out/Release --short --list="${k}" || true
   done
 fi

@@ -21,7 +21,6 @@ enable_widevine = true
 ignore_missing_widevine_signing_cert = true
 disable_fieldtrial_testing_config = true
 use_official_google_api_keys = false
-enterprise_cdp_attribution = false
 enable_iterator_debugging = false
 enable_mse_mpeg2ts_stream_parser = true
 fatal_linker_warnings = false
