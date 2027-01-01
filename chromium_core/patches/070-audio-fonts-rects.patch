@@ -29,17 +29,18 @@ diff --git a/third_party/blink/renderer/modules/webaudio/audio_context.cc b/thir
 diff --git a/third_party/blink/renderer/modules/webaudio/offline_audio_context.cc b/third_party/blink/renderer/modules/webaudio/offline_audio_context.cc
 --- a/third_party/blink/renderer/modules/webaudio/offline_audio_context.cc
 +++ b/third_party/blink/renderer/modules/webaudio/offline_audio_context.cc
-@@ -24,6 +24,9 @@
+@@ -24,6 +24,10 @@
   */
  
  #include "third_party/blink/renderer/modules/webaudio/offline_audio_context.h"
 +
 +#include "components/antidetect/antidetect_config.h"
 +#include "components/antidetect/antidetect_noise.h"
++#include "third_party/blink/renderer/platform/weborigin/security_origin.h"
  
  #include <optional>
  
-@@ -651,6 +654,21 @@
+@@ -651,6 +655,23 @@
        return;
      }
  
@@ -47,8 +48,10 @@ diff --git a/third_party/blink/renderer/modules/webaudio/offline_audio_context.c
 +        antidetect::AntidetectConfig::IsModuleEnabled("audio")) {
 +      const auto& cfg = antidetect::AntidetectConfig::Get();
 +      std::string origin;
-+      if (GetExecutionContext()->GetSecurityOrigin()) {
-+        origin = GetExecutionContext()->GetSecurityOrigin()->ToString().Utf8();
++      if (ExecutionContext* ctx = GetExecutionContext()) {
++        if (const SecurityOrigin* sec_origin = ctx->GetSecurityOrigin()) {
++          origin = sec_origin->ToString().Utf8();
++        }
 +      }
 +      for (unsigned ch = 0; ch < rendered_buffer->numberOfChannels(); ++ch) {
 +        NotShared<DOMFloat32Array> data = rendered_buffer->getChannelData(ch);
@@ -86,7 +89,7 @@ diff --git a/third_party/blink/renderer/platform/fonts/font_cache.cc b/third_par
 diff --git a/third_party/blink/renderer/core/dom/element.cc b/third_party/blink/renderer/core/dom/element.cc
 --- a/third_party/blink/renderer/core/dom/element.cc
 +++ b/third_party/blink/renderer/core/dom/element.cc
-@@ -25,6 +25,10 @@
+@@ -25,6 +25,12 @@
   */
  
  #include "third_party/blink/renderer/core/dom/element.h"
@@ -94,10 +97,12 @@ diff --git a/third_party/blink/renderer/core/dom/element.cc b/third_party/blink/
 +#include "components/antidetect/antidetect_config.h"
 +#include "components/antidetect/antidetect_noise.h"
 +#include "components/antidetect/antidetect_prng.h"
++#include "third_party/blink/renderer/core/execution_context/execution_context.h"
++#include "third_party/blink/renderer/platform/weborigin/security_origin.h"
  
  #include <algorithm>
  #include <bitset>
-@@ -3565,4 +3569,22 @@
+@@ -3565,4 +3571,24 @@
    DCHECK(element_layout_object);
    GetDocument().AdjustRectForScrollAndAbsoluteZoom(result,
                                                     *element_layout_object);
@@ -111,8 +116,10 @@ diff --git a/third_party/blink/renderer/core/dom/element.cc b/third_party/blink/
 +    const uint32_t elem_hash = static_cast<uint32_t>(
 +        antidetect::FNV1a64(localName().Utf8()));
 +    std::string origin;
-+    if (GetDocument().GetSecurityOrigin()) {
-+      origin = GetDocument().GetSecurityOrigin()->ToString().Utf8();
++    if (ExecutionContext* ctx = GetDocument().GetExecutionContext()) {
++      if (const SecurityOrigin* sec_origin = ctx->GetSecurityOrigin()) {
++        origin = sec_origin->ToString().Utf8();
++      }
 +    }
 +    antidetect::ApplyClientRectNoise(x, y, w, h, cfg.client_rects_seed,
 +                                     origin, elem_hash);
